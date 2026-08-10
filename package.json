@@ -1,0 +1,25 @@
+{
+  "name": "nexo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Nexo — AI-Powered Local Media Intelligence & Library",
+  "scripts": {
+    "dev": "npm run dev --prefix apps/web",
+    "dev:api": ".venv\\Scripts\\python -m uvicorn app.main:app --app-dir apps/api --reload --port 8000",
+    "build": "npm run build --prefix apps/web",
+    "lint": "npm run lint --prefix apps/web",
+    "test:api": ".venv\\Scripts\\pytest apps/api/tests -v",
+    "docker:up": "docker-compose up -d --build",
+    "docker:down": "docker-compose down"
+  },
+  "keywords": [
+    "media-library",
+    "ai-organization",
+    "fastapi",
+    "nextjs",
+    "tmdb",
+    "multimodal"
+  ],
+  "author": "Nexo Team",
+  "license": "MIT"
+}
