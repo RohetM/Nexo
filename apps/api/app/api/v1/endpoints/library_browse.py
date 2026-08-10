@@ -10,12 +10,13 @@ from sqlalchemy import select, func, or_, desc, asc
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database import get_db
-from app.models.media import Movie, Series, Season, Episode, Genre, MediaFile, FileStatus
+from app.core.database import get_db, get_session_context
+from app.models.media import Movie, Series, Season, Episode, Genre, MediaFile, FileStatus, MediaRoot
 from app.models.job import IdentificationResult
 from app.models.review import ReviewItem, ReviewStatus
 from app.models.watch_history import WatchHistory
 from app.services.metadata_service import MetadataService
+from app.services.ingestion_service import LibraryIngestionService
 from app.schemas.browse import (
     GenreBadge,
     MediaTechnicalInfo,
@@ -884,3 +885,109 @@ async def get_home_dashboard(db: AsyncSession = Depends(get_db)) -> HomeResponse
         popular_series=pop_series,
         needs_review_count=needs_review,
     )
+
+
+# ------------------------------------------------------------------
+# Library Ingestion — Promote identified files to library records
+# ------------------------------------------------------------------
+
+@router.post("/ingest", tags=["Library Browse"])
+async def ingest_library(
+    media_root_id: Optional[int] = Query(None, description="Ingest only files from this media root"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Promote all accepted IdentificationResult records into Movie / Series / Season / Episode rows.
+
+    Call this after running a scan + batch identification to populate the browsable library.
+    Idempotent — re-running updates existing records without creating duplicates.
+    """
+    service = LibraryIngestionService(db=db)
+    if media_root_id is not None:
+        summary = await service.ingest_root(media_root_id)
+    else:
+        summary = await service.ingest_all()
+
+    return {
+        "status": "completed",
+        "summary": summary.to_dict(),
+    }
+
+
+@router.post("/scan-and-ingest", tags=["Library Browse"])
+async def scan_identify_and_ingest(
+    media_root_id: Optional[int] = Query(None, description="Target media root ID. Uses DEFAULT_MEDIA_ROOT if omitted."),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    One-shot convenience endpoint: scan → identify → ingest for a media root.
+
+    Steps performed synchronously (may be slow for large libraries):
+      1. Scan the media root (discover files, probe technical metadata)
+      2. Run batch identification (filename parsing + TMDB lookup)
+      3. Ingest accepted results into Movie / Series / Episode records
+    """
+    import uuid
+    from app.media.scanner import MediaScanner
+    from app.media.identification.engine import IdentificationEngine
+    from app.core.config import settings
+    from app.media.security import validate_media_root_path, PathSecurityException
+
+    # Resolve media root
+    if media_root_id is None:
+        # Look up by DEFAULT_MEDIA_ROOT path
+        try:
+            resolved = str(validate_media_root_path(settings.DEFAULT_MEDIA_ROOT))
+        except PathSecurityException as e:
+            raise HTTPException(status_code=400, detail=f"DEFAULT_MEDIA_ROOT not accessible: {e}")
+        root_res = await db.execute(select(MediaRoot).where(MediaRoot.path == resolved))
+        root = root_res.scalar_one_or_none()
+        if not root:
+            raise HTTPException(status_code=404, detail="Default media root not registered. Restart the API server to auto-register it.")
+        media_root_id = root.id
+
+    # 1. Scan
+    from app.models.job import ScanJob, JobStatus
+    scan_id = str(uuid.uuid4())
+    scan_job = ScanJob(id=scan_id, media_root_id=media_root_id, status=JobStatus.PENDING)
+    db.add(scan_job)
+    await db.commit()
+
+    scanner = MediaScanner(db=db)
+    scan_summary = await scanner.scan_root(media_root_id=media_root_id, scan_id=scan_id)
+
+    # 2. Identify all NEW/MODIFIED/SCANNED files
+    id_engine = IdentificationEngine(db=db)
+    files_res = await db.execute(
+        select(MediaFile).where(
+            MediaFile.media_root_id == media_root_id,
+            MediaFile.scan_status.in_([FileStatus.NEW, FileStatus.MODIFIED, FileStatus.SCANNED]),
+        )
+    )
+    files_to_identify = files_res.scalars().all()
+    identified = 0
+    needs_review = 0
+    for f in files_to_identify:
+        try:
+            result = await id_engine.identify_file(f)
+            if result.is_accepted:
+                identified += 1
+            else:
+                needs_review += 1
+        except Exception as e:
+            logger.warning(f"Identification error for {f.filename}: {e}")
+
+    # 3. Ingest
+    ingest_service = LibraryIngestionService(db=db)
+    ingest_summary = await ingest_service.ingest_root(media_root_id)
+
+    return {
+        "status": "completed",
+        "scan": scan_summary.to_dict(),
+        "identification": {
+            "processed": len(files_to_identify),
+            "auto_accepted": identified,
+            "needs_review": needs_review,
+        },
+        "ingestion": ingest_summary.to_dict(),
+    }

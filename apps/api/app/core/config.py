@@ -1,5 +1,5 @@
-from typing import List, Literal, Dict, Any
-from pydantic import Field, field_validator
+from typing import List, Literal, Dict, Any, Optional
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,12 +22,11 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     APP_PORT: int = 8000
     WEB_PORT: int = 3000
-    CORS_ORIGINS: List[str] = [
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-    ]
+    # CORS: comma-separated list of allowed origins, or "*" for development open access.
+    # Example: "http://localhost:3000,http://172.25.12.20:3000"
+    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000"
+    # When true (development default), allow ALL origins — eliminates cross-IP CORS errors.
+    CORS_ALLOW_ALL_ORIGINS: bool = True
 
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./nexo.db"
@@ -85,6 +84,10 @@ class Settings(BaseSettings):
     # Confidence Thresholds
     AUTO_ACCEPT_CONFIDENCE: float = 0.88
     NEEDS_REVIEW_CONFIDENCE: float = 0.60
+
+    @property
+    def cors_origins_list(self) -> List[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
     @property
     def allowed_extensions_list(self) -> List[str]:

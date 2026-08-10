@@ -63,10 +63,24 @@ async def execute_batch_identification(job_info):
                     },
                 )
 
+        # Auto-ingest accepted results → creates Movie/Series/Episode DB rows
+        try:
+            from app.services.ingestion_service import LibraryIngestionService
+            ingest_service = LibraryIngestionService(db=db)
+            if root_id is not None:
+                ingest_summary = await ingest_service.ingest_root(root_id)
+            else:
+                ingest_summary = await ingest_service.ingest_all()
+            logger.info(f"Auto-ingest after batch identification: {ingest_summary.to_dict()}")
+        except Exception as ingest_err:
+            logger.warning(f"Auto-ingest failed (non-fatal): {ingest_err}")
+            ingest_summary = None
+
         return {
             "total": total,
             "identified": identified_count,
             "needs_review": needs_review_count,
+            "ingested": ingest_summary.to_dict() if ingest_summary else None,
         }
 
 

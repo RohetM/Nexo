@@ -1,0 +1,10 @@
+
+> web@0.1.0 dev
+> next dev --port 3000
+
+   ▲ Next.js 15.5.23
+   - Local:        http://localhost:3000
+   - Network:      http://192.168.220.3:3000
+   - Environments: .env.local
+
+ ✓ Starting...
