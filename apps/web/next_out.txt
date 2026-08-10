@@ -8,3 +8,4 @@
    - Environments: .env.local
 
  ✓ Starting...
+ ✓ Ready in 18.6s

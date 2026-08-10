@@ -1,0 +1,3 @@
+2026-08-10 17:41:44 | INFO     | nexo:16 | Starting Nexo API v0.1.0 [development]
+2026-08-10 17:41:44 | INFO     | nexo:21 | Database tables initialized successfully
+2026-08-10 17:41:44 | INFO     | nexo:65 | DEFAULT_MEDIA_ROOT already registered (id=2): D:\Telegram Desktop
