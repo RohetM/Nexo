@@ -48,3 +48,37 @@ class FileFingerprinter:
             hasher.update(b"metadata_only_fallback")
 
         return hasher.hexdigest()
+
+    @staticmethod
+    def _content_fingerprint_sync(path: Union[str, Path]) -> str:
+        p = Path(path)
+        file_size = p.stat().st_size
+        hasher = hashlib.sha256()
+        hasher.update(f"content:{file_size}|".encode("utf-8"))
+        try:
+            with open(p, "rb") as f:
+                head = f.read(CHUNK_SIZE)
+                hasher.update(head)
+                if file_size > CHUNK_SIZE * 2:
+                    f.seek(max(0, file_size - CHUNK_SIZE))
+                    tail = f.read(CHUNK_SIZE)
+                    hasher.update(tail)
+        except (OSError, PermissionError) as e:
+            logger.warning(f"Partial read failed for content fingerprinting {p}: {e}")
+            hasher.update(b"metadata_only_fallback")
+        return hasher.hexdigest()
+
+    @staticmethod
+    async def content_fingerprint(path: Union[str, Path]) -> str:
+        """Content-only fingerprint (size + head/tail SHA-256, no mtime).
+
+        Files with identical content produce identical values regardless of when
+        they were written, which makes them suitable for duplicate detection.
+        """
+        p = Path(path)
+        if not p.exists() or not p.is_file():
+            raise FileNotFoundError(f"File not found for fingerprinting: {p}")
+        import asyncio
+        return await asyncio.get_running_loop().run_in_executor(
+            None, FileFingerprinter._content_fingerprint_sync, p
+        )

@@ -138,9 +138,9 @@ async def test_recovery_does_not_move_files(db_session, recovery_setup):
     assert op.status == OrgOperationStatus.FAILED
     assert "Process crash detected" in op.error_message
 
-    # Plan should be transitioned from EXECUTING
+    # Plan should be transitioned from EXECUTING to FAILED (since 0 items completed)
     await db_session.refresh(plan)
-    assert plan.status == OrganizationPlanStatus.PARTIALLY_COMPLETED
+    assert plan.status == OrganizationPlanStatus.FAILED
 
 
 @pytest.mark.asyncio
@@ -174,3 +174,23 @@ async def test_recovery_api_endpoints(client: AsyncClient, recovery_setup):
     assert resp2.status_code == 200
     assert resp2.json()["interrupted_count"] == 0
     assert resp2.json()["recovery_status"] == "CLEAN"
+
+
+@pytest.mark.asyncio
+async def test_recovery_transitions_warning_items_to_failed(db_session, recovery_setup):
+    """Verify that items in WARNING status are transitioned to FAILED by recovery."""
+    _, plan, item, op, _, _ = recovery_setup
+
+    # Transition item status to WARNING to simulate a warning item being executed
+    item.status = PlanItemStatus.WARNING
+    await db_session.commit()
+
+    service = OrganizationRecoveryService(db_session)
+    result = await service.mark_interrupted_operations_failed()
+
+    assert result["recovered_count"] == 1
+
+    # Verify item status transitioned to FAILED
+    await db_session.refresh(item)
+    assert item.status == PlanItemStatus.FAILED
+    assert "Process crash detected" in item.conflict_message

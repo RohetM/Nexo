@@ -46,9 +46,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/nexo
       REDIS_URL: redis://redis:6379/0
       JOB_ENGINE: celery
-      METADATA_PROVIDER: ${METADATA_PROVIDER:-mock}
+      METADATA_PROVIDER: ${METADATA_PROVIDER:-tmdb}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
-      AI_PROVIDER: ${AI_PROVIDER:-mock}
+      AI_PROVIDER: ${AI_PROVIDER:-openai}
       AI_API_KEY: ${AI_API_KEY:-}
       DEFAULT_MEDIA_ROOT: /media
     volumes:
@@ -71,9 +71,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:postgrespassword@postgres:5432/nexo
       REDIS_URL: redis://redis:6379/0
       JOB_ENGINE: celery
-      METADATA_PROVIDER: ${METADATA_PROVIDER:-mock}
+      METADATA_PROVIDER: ${METADATA_PROVIDER:-tmdb}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
-      AI_PROVIDER: ${AI_PROVIDER:-mock}
+      AI_PROVIDER: ${AI_PROVIDER:-openai}
       AI_API_KEY: ${AI_API_KEY:-}
       DEFAULT_MEDIA_ROOT: /media
     volumes:
@@ -88,12 +88,14 @@ services:
     build:
       context: ./apps/web
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
     container_name: nexo-frontend
     restart: unless-stopped
     ports:
       - "3000:3000"
     environment:
-      NEXT_PUBLIC_API_URL: http://backend:8000
+      INTERNAL_API_URL: http://backend:8000
     depends_on:
       - backend
 

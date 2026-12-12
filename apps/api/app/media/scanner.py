@@ -3,6 +3,7 @@ import asyncio
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable, Awaitable
 from datetime import datetime, timezone
+from collections import defaultdict
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +14,8 @@ from app.models.job import ScanJob, JobStatus
 from app.media.fingerprint import FileFingerprinter
 from app.media.probe import MediaProbe, MediaProbeResult
 from app.media.security import normalize_and_resolve_path, validate_media_root_path, is_safe_subpath
+
+CHECKPOINT_INTERVAL = 10  # files between scan-job progress commits
 
 
 class ScanResultSummary:
@@ -49,6 +52,7 @@ class MediaScanner:
         media_root_id: int,
         scan_id: str,
         progress_callback: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
     ) -> ScanResultSummary:
         summary = ScanResultSummary()
 
@@ -114,6 +118,28 @@ class MediaScanner:
 
         # 5. Process discovered files incrementally
         for idx, file_path in enumerate(discovered_paths):
+            # Cooperative cancellation: checked between every file
+            if cancel_check and cancel_check():
+                if scan_job:
+                    scan_job.status = JobStatus.CANCELLED
+                    scan_job.processed_files = summary.processed
+                    scan_job.new_files = summary.new_count
+                    scan_job.unchanged_files = summary.unchanged_count
+                    scan_job.modified_files = summary.modified_count
+                    scan_job.missing_files = 0  # missing pass not reached
+                    scan_job.failed_files = summary.failed_count
+                    scan_job.error_message = "Scan cancelled by user"
+                    scan_job.completed_at = datetime.now(timezone.utc)
+                await self.db.commit()
+                if progress_callback:
+                    await progress_callback({
+                        "type": "scan.cancelled",
+                        "summary": summary.to_dict(),
+                        "message": f"Scan cancelled after {summary.processed}/{summary.total} files.",
+                    })
+                logger.info(f"Scan of root id {media_root_id} cancelled at {summary.processed}/{summary.total}")
+                return summary
+
             path_str = str(file_path.resolve())
             discovered_path_strings.add(path_str)
             summary.processed += 1
@@ -144,6 +170,10 @@ class MediaScanner:
                         existing.modified_at = mtime
                         existing.fingerprint = fingerprint
                         existing.scan_status = FileStatus.MODIFIED
+                        try:
+                            existing.content_fingerprint = await FileFingerprinter.content_fingerprint(file_path)
+                        except (OSError, FileNotFoundError):
+                            existing.content_fingerprint = None
 
                         probe_res = await MediaProbe.probe(file_path)
                         self._apply_probe_result(existing, probe_res)
@@ -151,6 +181,11 @@ class MediaScanner:
                 else:
                     # New file - fingerprint and probe
                     fingerprint = await FileFingerprinter.fingerprint(file_path)
+                    content_fingerprint = None
+                    try:
+                        content_fingerprint = await FileFingerprinter.content_fingerprint(file_path)
+                    except (OSError, FileNotFoundError):
+                        content_fingerprint = None
                     new_file = MediaFile(
                         media_root_id=media_root_id,
                         file_path=path_str,
@@ -161,6 +196,7 @@ class MediaScanner:
                         file_size=file_size,
                         modified_at=mtime,
                         fingerprint=fingerprint,
+                        content_fingerprint=content_fingerprint,
                         scan_status=FileStatus.NEW,
                     )
                     probe_res = await MediaProbe.probe(file_path)
@@ -188,11 +224,26 @@ class MediaScanner:
                     "failed": summary.failed_count,
                 })
 
+            # Persist scan-job checkpoint so an interrupted run leaves real progress on record
+            if scan_job and (idx % CHECKPOINT_INTERVAL == 0 or idx == len(discovered_paths) - 1):
+                scan_job.processed_files = summary.processed
+                scan_job.new_files = summary.new_count
+                scan_job.unchanged_files = summary.unchanged_count
+                scan_job.modified_files = summary.modified_count
+                scan_job.failed_files = summary.failed_count
+                scan_job.current_file = file_path.name
+                await self.db.commit()
+
         # 6. Detect missing files (in DB but no longer on disk)
         for existing_path_str, existing_file in existing_files_by_path.items():
             if existing_path_str not in discovered_path_strings:
                 existing_file.scan_status = FileStatus.MISSING
                 summary.missing_count += 1
+
+        # 6b. Duplicate detection across the whole library (cross-root included)
+        duplicates_found = await self.mark_duplicates(self.db)
+        if duplicates_found:
+            logger.info(f"Duplicate detection: {duplicates_found} files flagged as duplicates")
 
         # 7. Update ScanJob & MediaRoot metadata
         if scan_job:
@@ -219,6 +270,68 @@ class MediaScanner:
 
         logger.info(f"Completed scan of {root.name}. Results: {summary.to_dict()}")
         return summary
+
+    @staticmethod
+    async def mark_duplicates(db: AsyncSession) -> int:
+        """Flag duplicate media files by content fingerprint groups across all roots.
+
+        Grouping uses the mtime-independent content fingerprint, so identical copies
+        written at different times are still matched. Within each group the
+        lowest-id file is kept as canonical; every other member is marked
+        is_duplicate=True with duplicate_of_id pointing at it. Rows without a
+        content fingerprint (added before this column existed and not yet rescanned)
+        are excluded from grouping. Flags are recomputed from scratch each call.
+        """
+        rows_res = await db.execute(
+            select(MediaFile.id, MediaFile.content_fingerprint, MediaFile.file_path)
+            .where(MediaFile.content_fingerprint.isnot(None))
+            .order_by(MediaFile.id)
+        )
+        rows = rows_res.all()
+
+        groups: Dict[str, List[int]] = defaultdict(list)
+        for file_id, content_fp, file_path in rows:
+            # Only group files that still exist on disk (a MISSING row must not
+            # consume the canonical-copy slot).
+            try:
+                if not Path(file_path).exists():
+                    continue
+            except OSError:
+                continue
+            groups[content_fp].append(file_id)
+
+        duplicate_ids: List[int] = []
+        duplicate_map: List[Dict[str, int]] = []  # per-row {id, duplicate_of_id}
+        for _content_fp, ids in groups.items():
+            if len(ids) > 1:
+                canonical = ids[0]
+                duplicate_ids.extend(ids[1:])
+                duplicate_map.extend({"d_id": d_id, "c_id": canonical} for d_id in ids[1:])
+
+        # Reset all flags, then reapply current duplicate groups.
+        # synchronize_session="fetch" keeps the ORM identity map in sync so
+        # subsequent reads observe the new flags without lazy refresh.
+        await db.execute(
+            update(MediaFile)
+            .values(is_duplicate=False, duplicate_of_id=None)
+            .execution_options(synchronize_session="fetch")
+        )
+        if duplicate_ids:
+            await db.execute(
+                update(MediaFile)
+                .where(MediaFile.id.in_(duplicate_ids))
+                .values(is_duplicate=True)
+                .execution_options(synchronize_session="fetch")
+            )
+            for entry in duplicate_map:
+                await db.execute(
+                    update(MediaFile)
+                    .where(MediaFile.id == entry["d_id"])
+                    .values(duplicate_of_id=entry["c_id"])
+                    .execution_options(synchronize_session="fetch")
+                )
+        await db.commit()
+        return len(duplicate_ids)
 
     @staticmethod
     def _apply_probe_result(media_file: MediaFile, probe: MediaProbeResult):

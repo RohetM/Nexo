@@ -84,6 +84,11 @@ class MediaProbe:
 
         except asyncio.TimeoutError:
             logger.error(f"ffprobe timed out on {p}")
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
             return MediaProbeResult(status=ProbeStatus.FAILED, error="ffprobe analysis timed out")
         except json.JSONDecodeError as e:
             logger.error(f"Malformed ffprobe JSON output for {p}: {e}")

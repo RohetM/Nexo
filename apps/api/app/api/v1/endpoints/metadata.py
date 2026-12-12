@@ -2,7 +2,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import settings
+from app.core.config import settings, ConfigurationError
 from app.core.database import get_db
 from app.providers.base import (
     MetadataSearchResult,
@@ -12,6 +12,7 @@ from app.providers.base import (
     EpisodeMetadata,
 )
 from app.providers.errors import MetadataNotFound, MetadataProviderError
+from app.providers.factory import get_metadata_provider
 from app.services.metadata_service import MetadataService, metrics
 from app.schemas.metadata import MetadataSearchResponse, MetadataStatusResponse
 
@@ -22,13 +23,29 @@ router = APIRouter(prefix="/metadata", tags=["Metadata"])
 async def get_metadata_status(
     db: AsyncSession = Depends(get_db),
 ) -> MetadataStatusResponse:
-    """Get metadata provider health and caching performance metrics."""
-    service = MetadataService(db=db)
-    is_avail = await service.provider.is_available()
-    stats = metrics.to_dict()
+    """Get metadata provider health and caching performance metrics.
 
-    provider_name = "tmdb" if settings.METADATA_PROVIDER == "tmdb" and settings.TMDB_API_KEY else "mock"
-    status_label = "Healthy" if is_avail else "Degraded"
+    This endpoint must never fail because the provider is unconfigured: it is the
+    diagnostic check callers use to discover that. Report the configured provider
+    and an honest availability/status label instead of raising.
+    """
+    provider_name = settings.METADATA_PROVIDER
+    is_avail = False
+    if provider_name == "tmdb" and settings.TMDB_API_KEY:
+        try:
+            provider = get_metadata_provider()
+            is_avail = await provider.is_available()
+            status_label = "Healthy" if is_avail else "Degraded"
+        except ConfigurationError:
+            status_label = "Misconfigured"
+        except MetadataProviderError:
+            status_label = "Degraded"
+    elif provider_name in ("tmdb", "mock"):
+        status_label = "NotConfigured"
+    else:
+        status_label = "Unsupported"
+
+    stats = metrics.to_dict()
 
     return MetadataStatusResponse(
         provider=provider_name,
@@ -44,6 +61,17 @@ async def get_metadata_status(
     )
 
 
+def _service_or_503(db: AsyncSession) -> MetadataService:
+    """Build the service, translating "provider not configured" into HTTP 503."""
+    try:
+        return MetadataService(db=db)
+    except ConfigurationError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Metadata provider is not configured: {e}",
+        )
+
+
 @router.get("/search", response_model=MetadataSearchResponse)
 async def search_metadata(
     q: str = Query(..., min_length=1, description="Title search query"),
@@ -52,7 +80,7 @@ async def search_metadata(
     db: AsyncSession = Depends(get_db),
 ) -> MetadataSearchResponse:
     """Search for movies and/or TV series across cached metadata or provider."""
-    service = MetadataService(db=db)
+    service = _service_or_503(db)
     results: List[MetadataSearchResult] = []
 
     try:
@@ -84,7 +112,7 @@ async def get_movie_metadata(
     db: AsyncSession = Depends(get_db),
 ) -> MovieMetadata:
     """Retrieve detailed movie metadata with poster, backdrop, genres, cast, and runtime."""
-    service = MetadataService(db=db)
+    service = _service_or_503(db)
     try:
         movie = await service.get_movie(movie_id)
         if not movie:
@@ -102,7 +130,7 @@ async def get_series_metadata(
     db: AsyncSession = Depends(get_db),
 ) -> SeriesMetadata:
     """Retrieve detailed TV series metadata with seasons list, overview, and cast."""
-    service = MetadataService(db=db)
+    service = _service_or_503(db)
     try:
         series = await service.get_series(series_id)
         if not series:
@@ -121,7 +149,7 @@ async def get_season_metadata(
     db: AsyncSession = Depends(get_db),
 ) -> SeasonMetadata:
     """Retrieve season details and episode catalog."""
-    service = MetadataService(db=db)
+    service = _service_or_503(db)
     try:
         season = await service.get_season(series_id, season_number)
         if not season:
@@ -144,7 +172,7 @@ async def get_episode_metadata(
     db: AsyncSession = Depends(get_db),
 ) -> EpisodeMetadata:
     """Retrieve single episode metadata with runtime, air date, and overview."""
-    service = MetadataService(db=db)
+    service = _service_or_503(db)
     try:
         episode = await service.get_episode(series_id, season_number, episode_number)
         if not episode:

@@ -15,6 +15,21 @@ async def test_parse_debug_api(client):
 
 
 @pytest.mark.asyncio
+async def test_batch_identification_route_not_shadowed(client, db_session, tmp_path):
+    """POST /identification/batch must not be captured by /identification/{media_file_id}."""
+    root = MediaRoot(name="Batch", path=str(tmp_path))
+    db_session.add(root)
+    await db_session.commit()
+    await db_session.refresh(root)
+
+    res = await client.post("/api/identification/batch", json={"media_root_id": root.id})
+    assert res.status_code == 202
+    data = res.json()
+    assert data["status"] == "queued"
+    assert "job_id" in data
+
+
+@pytest.mark.asyncio
 async def test_identify_single_file_api(client, db_session, tmp_path):
     root = MediaRoot(name="Test", path=str(tmp_path))
     db_session.add(root)

@@ -123,7 +123,7 @@ class SystemService:
         storage_status = cls.check_storage()
 
         overall = "operational"
-        if db_status.status == "error":
+        if db_status.status == "error" or storage_status.status != "available":
             overall = "degraded"
 
         return SystemStatusResponse(

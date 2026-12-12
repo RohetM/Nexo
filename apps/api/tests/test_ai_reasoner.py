@@ -1,13 +1,16 @@
 import pytest
 from app.ai.reasoner.reasoner import IntelligenceReasoner
-from app.ai.providers.mock import MockLLMProvider
+from app.ai.providers.base import LLMProvider
 from app.ai.models import LLMRequest, LLMResponse
 
 
 @pytest.mark.asyncio
 async def test_reasoner_hallucination_protection():
     # Provider that tries to invent a candidate ID not in supplied set
-    class HallucinatingProvider(MockLLMProvider):
+    class HallucinatingProvider(LLMProvider):
+        async def is_available(self) -> bool:
+            return True
+
         async def analyze(self, request: LLMRequest) -> LLMResponse:
             return LLMResponse(
                 selected_candidate_id="FAKE_HALLUCINATED_ID_9999",

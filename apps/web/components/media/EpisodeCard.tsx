@@ -14,6 +14,7 @@ interface EpisodeCardProps {
   episode: EpisodeItem;
   seriesTitle?: string;
   onWatchStateChange?: (episodeId: number, isWatched: boolean) => void;
+  onPlay?: (episode: EpisodeItem) => void;
   className?: string;
 }
 
@@ -21,6 +22,7 @@ export function EpisodeCard({
   episode,
   seriesTitle,
   onWatchStateChange,
+  onPlay,
   className,
 }: EpisodeCardProps) {
   const [isWatched, setIsWatched] = useState(episode.is_watched);
@@ -87,11 +89,21 @@ export function EpisodeCard({
         ) : null}
 
         {/* Play Overlay */}
-        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
-          <div className="w-10 h-10 rounded-full bg-red-600/90 text-white flex items-center justify-center shadow-lg shadow-red-950/80 transform scale-90 group-hover:scale-100 transition-transform">
-            <Play className="w-4 h-4 fill-white ml-0.5" />
-          </div>
-        </div>
+        {onPlay && (
+          <button
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onPlay(episode);
+            }}
+            className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center cursor-pointer"
+            title={episode.media_file_id ? "Play episode" : "Video file not linked"}
+          >
+            <div className="w-10 h-10 rounded-full bg-red-600/90 text-white flex items-center justify-center shadow-lg shadow-red-950/80 transform scale-90 group-hover:scale-100 transition-transform">
+              <Play className="w-4 h-4 fill-white ml-0.5" />
+            </div>
+          </button>
+        )}
 
         {/* Progress Bar */}
         {episode.progress_percent > 0 && !isWatched && (

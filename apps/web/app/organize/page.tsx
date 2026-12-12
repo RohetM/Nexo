@@ -186,7 +186,7 @@ function CreatePlanModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/roots`)
+    fetch(`${API_BASE}/api/library/roots`)
       .then((r) => r.json())
       .then((data) => {
         setRoots(data.roots || []);

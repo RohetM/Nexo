@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect, use, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -18,6 +18,8 @@ import {
   FileVideo,
   Info,
   Loader2,
+  X,
+  AlertTriangle,
 } from "lucide-react";
 import { ArtworkImage, formatArtworkUrl } from "@/components/media/ArtworkImage";
 import { RatingBadge } from "@/components/media/RatingBadge";
@@ -36,6 +38,13 @@ export default function MovieDetailPage({ params }: { params: Promise<{ id: stri
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [updatingWatch, setUpdatingWatch] = useState(false);
+  const [showPlayer, setShowPlayer] = useState(false);
+  const [subtitleUrl, setSubtitleUrl] = useState<string | null>(null);
+  const [playerError, setPlayerError] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastSavedRef = useRef<number>(0);
+  const SAVE_INTERVAL_MS = 10000;
 
   const fetchMovie = async () => {
     setLoading(true);
@@ -82,6 +91,103 @@ export default function MovieDetailPage({ params }: { params: Promise<{ id: stri
     } finally {
       setUpdatingWatch(false);
     }
+  };
+
+  const saveProgress = async (positionSeconds: number, completed = false) => {
+    if (!movie) return;
+    try {
+      await fetch(`${API_BASE}/api/library/watch-state/movie/${movie.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ position_seconds: Math.floor(positionSeconds), completed, is_watched: completed }),
+      });
+      if (!completed) {
+        setMovie((prev) =>
+          prev
+            ? {
+                ...prev,
+                last_position_seconds: Math.floor(positionSeconds),
+                progress_percent: prev.runtime_minutes
+                  ? Math.min(100, Math.round((positionSeconds / (prev.runtime_minutes * 60)) * 100))
+                  : prev.progress_percent,
+              }
+            : prev
+        );
+      }
+    } catch (err) {
+      console.error("Failed to save playback progress", err);
+    }
+  };
+
+  const persistProgressNow = async () => {
+    const v = videoRef.current;
+    if (!v || !v.duration) return;
+    const nearEnd = v.currentTime / v.duration >= 0.95;
+    await saveProgress(v.currentTime, nearEnd);
+  };
+
+  // Load subtitle tracks for the active stream
+  useEffect(() => {
+    if (!showPlayer || !movie?.media_file_id) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/library/stream/media/${movie.media_file_id}/subtitles`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const first = (data.subtitles || [])[0];
+        if (!cancelled && first?.url) setSubtitleUrl(`${API_BASE}${first.url}`);
+      } catch {
+        // Subtitle availability is optional; playback continues without it.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showPlayer, movie?.media_file_id]);
+
+  const handleLoadedMetadata = () => {
+    const v = videoRef.current;
+    if (!v || !movie) return;
+    const resumeAt = movie.last_position_seconds ?? 0;
+    if (resumeAt > 5 && v.duration && resumeAt < v.duration - 30) {
+      v.currentTime = resumeAt;
+    }
+  };
+
+  const handleTimeUpdate = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    const now = Date.now();
+    if (now - lastSavedRef.current > SAVE_INTERVAL_MS) {
+      lastSavedRef.current = now;
+      const nearEnd = v.duration ? v.currentTime / v.duration >= 0.95 : false;
+      saveProgress(v.currentTime, nearEnd);
+    }
+  };
+
+  const handlePause = () => {
+    persistProgressNow();
+  };
+
+  const handleEnded = () => {
+    const v = videoRef.current;
+    if (v) saveProgress(v.duration ? v.duration - 1 : 0, true);
+  };
+
+  const handleVideoError = () => {
+    setPlayerError(
+      "This video format cannot be played directly in the browser (unsupported codec or file unreadable). " +
+      "Nexo serves the file with HTTP Range support, but browsers can only natively play MP4 (H.264/AAC), WebM, and similar."
+    );
+  };
+
+  const closePlayer = async () => {
+    await persistProgressNow();
+    setShowPlayer(false);
+    setSubtitleUrl(null);
+    setPlayerError(null);
+    fetchMovie();
   };
 
   if (loading) {
@@ -194,7 +300,7 @@ export default function MovieDetailPage({ params }: { params: Promise<{ id: stri
             {/* Actions */}
             <div className="flex flex-wrap items-center gap-3 pt-3">
               <button
-                onClick={() => alert(`Starting playback for "${movie.title}"`)}
+                onClick={() => setShowPlayer(true)}
                 className="inline-flex items-center gap-2.5 px-6 py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-sm tracking-wide shadow-xl shadow-red-950/80 transition-all hover:scale-105"
               >
                 <Play className="w-4 h-4 fill-white" />
@@ -387,6 +493,52 @@ export default function MovieDetailPage({ params }: { params: Promise<{ id: stri
           )}
         </div>
       </div>
+      {/* 3. Video Player Overlay */}
+      {showPlayer && movie && (
+        <div className="fixed inset-0 z-[100] bg-black/95 backdrop-blur-sm flex flex-col animate-fadeIn">
+          <div className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-white/10">
+            <div className="min-w-0">
+              <h3 className="text-white text-sm sm:text-base font-bold truncate">{movie.title}</h3>
+              <p className="text-xs text-gray-400 truncate">
+                {movie.year ? `${movie.year} • ` : ""}Now Playing
+              </p>
+            </div>
+            <button
+              onClick={closePlayer}
+              className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-white/10 transition-colors flex-shrink-0"
+              title="Close player (progress is saved)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {playerError && (
+            <div className="mx-4 mt-3 p-3 rounded-lg bg-amber-950/70 border border-amber-700/60 text-amber-200 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <p>{playerError}</p>
+            </div>
+          )}
+
+          <div className="flex-1 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+            <video
+              ref={videoRef}
+              src={`${API_BASE}/api/library/stream/movie/${movie.id}`}
+              controls
+              autoPlay
+              crossOrigin="anonymous"
+              preload="auto"
+              onLoadedMetadata={handleLoadedMetadata}
+              onTimeUpdate={handleTimeUpdate}
+              onPause={handlePause}
+              onEnded={handleEnded}
+              onError={handleVideoError}
+              className="max-h-[80vh] w-auto max-w-full rounded-lg bg-black shadow-2xl"
+            >
+              {subtitleUrl && <track kind="subtitles" src={subtitleUrl} srcLang="en" label="Subtitles" default />}
+            </video>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

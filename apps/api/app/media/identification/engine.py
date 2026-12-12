@@ -24,7 +24,14 @@ class IdentificationEngine:
         logger.info(f"Running deterministic identification for: {media_file.filename}")
 
         # 1. Parse filename
-        parsed = self.parser.parse(media_file.filename)
+        folder_parts = ()
+        try:
+            from pathlib import PurePath
+            rel = (media_file.relative_path or "").replace("\\", "/")
+            folder_parts = PurePath(rel).parent.parts
+        except Exception:
+            pass
+        parsed = self.parser.parse(media_file.filename, folder_parts=folder_parts)
         
         candidates: List[Dict[str, Any]] = []
         top_match_title = parsed.title
@@ -59,6 +66,14 @@ class IdentificationEngine:
                             file_duration_sec=media_file.duration,
                         )
 
+                        final_score = score_res.score
+                        warnings = list(score_res.warnings)
+                        if "season_assumed" in parsed.parser_flags:
+                            # Season 1 was a guess (no season in the filename/folder): never auto-accept,
+                            # but stay above the bulk-approve threshold so the user can confirm in one click.
+                            final_score = min(final_score, 0.86)
+                            warnings.append("△ Season assumed to be 1 (not stated in filename or folder)")
+
                         candidate_entry = {
                             "tmdb_id": sm.id,
                             "title": sm.title,
@@ -68,9 +83,9 @@ class IdentificationEngine:
                             "year": sm.year,
                             "overview": sm.overview,
                             "poster_path": sm.poster_path,
-                            "score": score_res.score,
+                            "score": final_score,
                             "evidence": score_res.evidence,
-                            "warnings": score_res.warnings,
+                            "warnings": warnings,
                         }
                         candidates.append(candidate_entry)
                 except Exception as e:

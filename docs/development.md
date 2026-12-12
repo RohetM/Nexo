@@ -29,15 +29,7 @@ npm install
 cd ../..
 ```
 
-### 3. Seed Demo Media & Library
-```bash
-# Seed realistic demo media files and database entities
-$env:PYTHONPATH="apps/api"; .venv\Scripts\python -m app.demo --seed
-# On Linux/macOS:
-PYTHONPATH=apps/api .venv/bin/python -m app.demo --seed
-```
-
-### 4. Run Development Servers
+### 3. Run Development Servers
 ```bash
 # Terminal 1: Backend API (FastAPI)
 cd apps/api
@@ -75,19 +67,7 @@ npm run build
 
 ---
 
-## 🛠️ CLI Utilities
 
-### Demo Data Management
-```bash
-# Seed demo library
-PYTHONPATH=apps/api python -m app.demo --seed
-
-# Reset demo database
-PYTHONPATH=apps/api python -m app.demo --reset
-
-# Full clean (reset DB and remove generated fixture files)
-PYTHONPATH=apps/api python -m app.demo --clean
-```
 
 ---
 

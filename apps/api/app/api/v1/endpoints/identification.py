@@ -117,6 +117,37 @@ async def parse_filename_debug(filename: str) -> ParsedMediaResponse:
     )
 
 
+@router.post("/batch", response_model=BatchIdentificationResponse, status_code=status.HTTP_202_ACCEPTED)
+async def start_batch_identification(
+    payload: BatchIdentificationRequest,
+    db: AsyncSession = Depends(get_db),
+) -> BatchIdentificationResponse:
+    """Start background batch identification for multiple or all media files."""
+    query = select(MediaFile)
+    if payload.media_root_id is not None:
+        query = query.where(MediaFile.media_root_id == payload.media_root_id)
+    if payload.media_file_ids:
+        query = query.where(MediaFile.id.in_(payload.media_file_ids))
+
+    res = await db.execute(query)
+    files = res.scalars().all()
+
+    engine = get_job_engine()
+    job_id = await engine.enqueue(
+        job_type="batch_identification",
+        payload={
+            "media_root_id": payload.media_root_id,
+            "media_file_ids": payload.media_file_ids,
+        },
+    )
+
+    return BatchIdentificationResponse(
+        job_id=job_id,
+        status="queued",
+        total_files=len(files),
+    )
+
+
 @router.post("/{media_file_id}", response_model=IdentificationResultResponse)
 async def identify_single_file(
     media_file_id: int,
@@ -184,35 +215,4 @@ async def get_identification_result(
         is_reviewed=result.is_reviewed,
         candidates=result.candidates,
         created_at=result.created_at,
-    )
-
-
-@router.post("/batch", response_model=BatchIdentificationResponse, status_code=status.HTTP_202_ACCEPTED)
-async def start_batch_identification(
-    payload: BatchIdentificationRequest,
-    db: AsyncSession = Depends(get_db),
-) -> BatchIdentificationResponse:
-    """Start background batch identification for multiple or all media files."""
-    query = select(MediaFile)
-    if payload.media_root_id is not None:
-        query = query.where(MediaFile.media_root_id == payload.media_root_id)
-    if payload.media_file_ids:
-        query = query.where(MediaFile.id.in_(payload.media_file_ids))
-
-    res = await db.execute(query)
-    files = res.scalars().all()
-
-    engine = get_job_engine()
-    job_id = await engine.enqueue(
-        job_type="batch_identification",
-        payload={
-            "media_root_id": payload.media_root_id,
-            "media_file_ids": payload.media_file_ids,
-        },
-    )
-
-    return BatchIdentificationResponse(
-        job_id=job_id,
-        status="queued",
-        total_files=len(files),
     )

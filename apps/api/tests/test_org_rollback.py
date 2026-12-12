@@ -237,3 +237,33 @@ async def test_plan_rollback_no_ops_returns_zero(db_session, basics):
     assert result["total_operations"] == 0
     assert result["succeeded"] == 0
     assert result["blocked"] == 0
+
+
+# ---- Rollback self healing test ----
+
+@pytest.mark.asyncio
+async def test_rollback_self_healing_already_at_source(db_session, basics, tmp_path):
+    """If the file is already back at the source path, rollback should succeed (self-heal)."""
+    root, org, plan = basics
+
+    src = tmp_path / "media" / "self_heal.mkv"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"CONTENT" * 100)
+
+    from app.media.fingerprint import FileFingerprinter
+    src_fp = await FileFingerprinter.fingerprint(src)
+
+    # Organized destination path does NOT exist (simulating it was already moved/deleted)
+    dest = org / "Movies" / "SelfHeal (2020)" / "SelfHeal (2020).mkv"
+
+    op = await _make_op(db_session, plan, src, dest, src_fp=src_fp, dest_fp="dest_fp")
+
+    engine = OrganizationRollbackEngine(db_session)
+    result = await engine.rollback_operation(op.id)
+
+    # Rollback should succeed because the correct file is already back at source
+    assert result["success"] is True
+    assert result["blocked"] is False
+
+    await db_session.refresh(op)
+    assert op.status == OrgOperationStatus.ROLLED_BACK

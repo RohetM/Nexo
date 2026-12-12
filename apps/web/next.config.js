@@ -1,6 +1,11 @@
+const path = require('path');
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  output: 'standalone',
+  // Silences the "multiple lockfiles" warning caused by the root package.json.
+  outputFileTracingRoot: path.join(__dirname),
   images: {
     remotePatterns: [
       {

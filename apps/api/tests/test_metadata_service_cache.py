@@ -1,15 +1,50 @@
 import pytest
 from datetime import datetime, timezone, timedelta
 from unittest.mock import AsyncMock
-from app.providers.base import MetadataSearchResult, MovieMetadata
-from app.providers.mock_metadata import MockMetadataProvider
+from typing import List, Optional, Any
+from app.providers.base import MetadataProvider, MetadataSearchResult, MovieMetadata
 from app.services.metadata_service import MetadataService, metrics
 from app.models.media import MediaMetadataCache
 
 
+class StubMetadataProvider(MetadataProvider):
+    async def is_available(self) -> bool:
+        return True
+
+    async def search_movie(self, query: str, year: Optional[int] = None) -> List[MetadataSearchResult]:
+        return [
+            MetadataSearchResult(
+                id=155,
+                title="The Dark Knight",
+                media_type="movie",
+                year=2008,
+            )
+        ]
+
+    async def search_series(self, query: str, year: Optional[int] = None) -> List[MetadataSearchResult]:
+        return []
+
+    async def get_movie(self, movie_id: int) -> Optional[MovieMetadata]:
+        return MovieMetadata(
+            id=155,
+            title="The Dark Knight",
+            year=2008,
+            runtime_minutes=152,
+        )
+
+    async def get_series(self, series_id: int) -> Optional[Any]:
+        return None
+
+    async def get_season(self, series_id: int, season_number: int) -> Optional[Any]:
+        return None
+
+    async def get_episode(self, series_id: int, season_number: int, episode_number: int) -> Optional[Any]:
+        return None
+
+
 @pytest.mark.asyncio
 async def test_metadata_service_cache_miss_and_hit(db_session):
-    mock_provider = MockMetadataProvider()
+    mock_provider = StubMetadataProvider()
     service = MetadataService(db=db_session, provider=mock_provider)
 
     initial_hits = metrics.cache_hits
@@ -30,7 +65,7 @@ async def test_metadata_service_cache_miss_and_hit(db_session):
 
 @pytest.mark.asyncio
 async def test_metadata_service_movie_caching(db_session):
-    mock_provider = MockMetadataProvider()
+    mock_provider = StubMetadataProvider()
     service = MetadataService(db=db_session, provider=mock_provider)
 
     # 1. Fetch movie details -> populates cache
@@ -66,7 +101,7 @@ async def test_metadata_service_stale_cache_fallback(db_session):
     await db_session.commit()
 
     # Create provider that fails
-    failing_provider = MockMetadataProvider()
+    failing_provider = StubMetadataProvider()
     failing_provider.get_movie = AsyncMock(side_effect=Exception("Provider API down"))
 
     service = MetadataService(db=db_session, provider=failing_provider)

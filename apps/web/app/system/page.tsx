@@ -9,6 +9,7 @@ import {
   Globe, 
   Cpu, 
   HardDrive, 
+  FolderOpen,
   RefreshCw, 
   CheckCircle2, 
   AlertCircle, 
@@ -16,15 +17,31 @@ import {
   Activity,
   Layers,
   Zap,
-  Clock
+  Clock,
+  Folder,
+  Shield
 } from "lucide-react";
 import { fetchSystemStatus, fetchMetadataStatus, fetchAIStatus } from "@/lib/api";
 import { SystemStatusResponse, ComponentStatus, MetadataStatusResponse, AIStatusSummary } from "@/types";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+interface MediaRoot {
+  id: number;
+  name: string;
+  path: string;
+  is_active: boolean;
+  file_count?: number;
+  last_scan_at?: string;
+}
 
 export default function SystemStatusPage() {
   const [status, setStatus] = useState<SystemStatusResponse | null>(null);
   const [metaStatus, setMetaStatus] = useState<MetadataStatusResponse | null>(null);
   const [aiStatus, setAiStatus] = useState<AIStatusSummary | null>(null);
+  const [mediaRoots, setMediaRoots] = useState<MediaRoot[]>([]);
+  const [secretsData, setSecretsData] = useState<any>(null);
+  const [publicApis, setPublicApis] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
@@ -33,14 +50,20 @@ export default function SystemStatusPage() {
     setLoading(true);
     setError(null);
     try {
-      const [sysData, metaData, aiData] = await Promise.all([
+      const [sysData, metaData, aiData, rootsData, secretsRes, apisRes] = await Promise.all([
         fetchSystemStatus(),
         fetchMetadataStatus().catch(() => null),
         fetchAIStatus().catch(() => null),
+        fetch(`${API_BASE}/api/library/roots`).then(r => r.ok ? r.json() : []).catch(() => []),
+        fetch(`${API_BASE}/api/system/security/secrets`).then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch(`${API_BASE}/api/system/public-apis`).then(r => r.ok ? r.json() : []).catch(() => []),
       ]);
       setStatus(sysData);
       setMetaStatus(metaData);
       setAiStatus(aiData);
+      setMediaRoots(Array.isArray(rootsData) ? rootsData : rootsData?.roots ?? []);
+      setSecretsData(secretsRes);
+      setPublicApis(apisRes);
       setLastRefreshed(new Date());
     } catch (err: any) {
       setError(err.message || "Failed to reach Nexo backend API. Please ensure the backend server is running.");
@@ -156,6 +179,56 @@ export default function SystemStatusPage() {
           </div>
         </div>
       )}
+
+      {/* LIBRARY SOURCE — Real media root indicator */}
+      <div className="glass-panel p-6 rounded-2xl border border-[#292d3f] bg-[#0d0f17] space-y-4 shadow-xl">
+        <div className="flex items-center gap-3 border-b border-white/5 pb-4">
+          <div className="w-9 h-9 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400">
+            <FolderOpen className="w-5 h-5" />
+          </div>
+          <div>
+            <h3 className="text-base font-bold text-white">Library Source</h3>
+            <p className="text-xs text-gray-400">Real media roots configured for scanning and indexing</p>
+          </div>
+        </div>
+
+        {mediaRoots.length === 0 ? (
+          <div className="flex items-center gap-3 p-4 rounded-xl bg-amber-950/20 border border-amber-800/30">
+            <AlertCircle className="w-5 h-5 text-amber-400 flex-shrink-0" />
+            <div>
+              <p className="text-sm font-semibold text-amber-300">No media roots registered</p>
+              <p className="text-xs text-amber-300/60 mt-0.5">Configure DEFAULT_MEDIA_ROOT in your .env file and restart the server.</p>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {mediaRoots.map((root) => (
+              <div key={root.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-[#131520] border border-[#212536]">
+                <div className="flex items-start gap-3 min-w-0">
+                  <Folder className="w-5 h-5 text-red-400 flex-shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-white truncate">{root.name}</p>
+                    <p className="text-xs text-gray-400 font-mono break-all mt-0.5">{root.path}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-3 flex-shrink-0">
+                  {root.file_count !== undefined && (
+                    <span className="text-xs text-gray-400 font-mono">{root.file_count} files</span>
+                  )}
+                  <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                    root.is_active
+                      ? "bg-emerald-950/80 text-emerald-300 border border-emerald-800/50"
+                      : "bg-gray-900/80 text-gray-400 border border-gray-700/50"
+                  }`}>
+                    {root.is_active ? <CheckCircle2 className="w-3 h-3" /> : <XCircle className="w-3 h-3" />}
+                    {root.is_active ? "Active" : "Inactive"}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* METADATA PROVIDER & CACHING PERFORMANCE */}
       {metaStatus && (
@@ -344,6 +417,128 @@ export default function SystemStatusPage() {
           )}
         </div>
       )}
+
+      {/* SECURITY AUDIT */}
+      <div className="glass-panel p-6 rounded-2xl border border-[#292d3f] bg-[#0d0f17] space-y-4 shadow-xl">
+        <div className="flex items-center justify-between border-b border-white/5 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-red-500/10 border border-red-500/20 flex items-center justify-center text-red-400">
+              <Shield className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Security Audit</h3>
+              <p className="text-xs text-gray-400">Secret detection & credential scanning reports</p>
+            </div>
+          </div>
+          {secretsData && (
+            <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+              secretsData.status === "clean"
+                ? "bg-emerald-950/80 text-emerald-300 border border-emerald-800/50"
+                : secretsData.status === "warning"
+                ? "bg-amber-950/80 text-amber-300 border border-amber-800/50"
+                : "bg-red-950/80 text-red-300 border border-red-800/50"
+            }`}>
+              {secretsData.status === "clean" && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+              {secretsData.status === "warning" && <AlertCircle className="w-3.5 h-3.5 text-amber-400" />}
+              {secretsData.status === "degraded" && <XCircle className="w-3.5 h-3.5 text-red-400" />}
+              {secretsData.status.toUpperCase()}
+            </span>
+          )}
+        </div>
+
+        {!secretsData ? (
+          <div className="text-xs text-gray-400 py-2">Security scan failed or unavailable.</div>
+        ) : (
+          <div className="space-y-3">
+            {secretsData.errors && secretsData.errors.map((err: string, i: number) => (
+              <div key={i} className="p-3 rounded-lg bg-red-950/20 border border-red-800/30 text-xs text-red-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0" />
+                <span>Scan Warning: {err}</span>
+              </div>
+            ))}
+
+            {secretsData.findings.length === 0 ? (
+              <div className="flex items-center gap-3 p-4 rounded-xl bg-emerald-950/10 border border-emerald-800/20 text-emerald-300 text-xs">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                <div>
+                  <p className="font-semibold">No secrets detected</p>
+                  <p className="text-emerald-300/60 mt-0.5">Complementary scanner found no exposed OpenAI API keys, Telegram tokens, or private keys.</p>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="text-xs font-semibold text-amber-400">⚠️ Detected Credentials & Tokens ({secretsData.findings.length})</p>
+                <div className="max-h-60 overflow-y-auto space-y-2 pr-2">
+                  {secretsData.findings.map((f: any, i: number) => (
+                    <div key={i} className="p-3 rounded-lg bg-[#131520] border border-[#212536] text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 font-mono">
+                      <div>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-950/50 text-amber-300 text-[10px] font-bold uppercase mr-2 border border-amber-800/30">
+                          {f.type}
+                        </span>
+                        <span className="text-gray-300">{f.relative_path} (line {f.line_number})</span>
+                      </div>
+                      <span className="text-red-400 text-right font-semibold break-all">{f.masked}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* PUBLIC APIS DIRECTORY */}
+      <div className="glass-panel p-6 rounded-2xl border border-[#292d3f] bg-[#0d0f17] space-y-4 shadow-xl">
+        <div className="flex items-center justify-between border-b border-white/5 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-purple-500/10 border border-purple-500/20 flex items-center justify-center text-purple-400">
+              <Globe className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Alternative Provider Directory</h3>
+              <p className="text-xs text-gray-400">Media API metadata resources discovered from Public APIs catalog</p>
+            </div>
+          </div>
+          <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-purple-950/80 text-purple-300 border border-purple-800/50 font-mono">
+            {publicApis.length} PROVIDERS
+          </span>
+        </div>
+
+        {publicApis.length === 0 ? (
+          <div className="text-xs text-gray-400 py-2">No providers directory list loaded.</div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-h-96 overflow-y-auto pr-2">
+            {publicApis.map((api: any, i: number) => (
+              <div key={i} className="p-4 rounded-xl bg-[#131520] border border-[#212536] flex flex-col justify-between gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="font-bold text-white text-sm">{api.name}</h4>
+                    <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 text-gray-400 text-[10px] uppercase font-bold">
+                      {api.category}
+                    </span>
+                  </div>
+                  <p className="text-gray-400 leading-relaxed line-clamp-2">{api.description}</p>
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/5">
+                  <div className="flex items-center gap-2 text-[10px] text-gray-400">
+                    <span>Auth: <span className="font-semibold text-gray-200">{api.auth}</span></span>
+                    <span>•</span>
+                    <span>HTTPS: <span className={api.https ? "text-emerald-400" : "text-amber-400"}>{api.https ? "Yes" : "No"}</span></span>
+                  </div>
+                  <a
+                    href={api.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-xs text-red-400 hover:text-red-300 font-semibold hover:underline"
+                  >
+                    Docs &rarr;
+                  </a>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {lastRefreshed && (
         <p className="text-right text-xs text-gray-500 font-mono">

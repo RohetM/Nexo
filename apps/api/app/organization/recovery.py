@@ -87,7 +87,7 @@ class OrganizationRecoveryService:
                 select(OrganizationPlanItem).where(OrganizationPlanItem.id == op.plan_item_id)
             )
             item = item_res.scalar_one_or_none()
-            if item and item.status in (PlanItemStatus.PENDING, PlanItemStatus.READY):
+            if item and item.status in (PlanItemStatus.PENDING, PlanItemStatus.READY, PlanItemStatus.WARNING):
                 item.status = PlanItemStatus.FAILED
                 item.conflict_message = "Process crash detected during execution"
 
@@ -97,9 +97,32 @@ class OrganizationRecoveryService:
                 select(OrganizationPlan).where(OrganizationPlan.id == plan_id)
             )
             plan = plan_res.scalar_one_or_none()
-            if plan and plan.status == OrganizationPlanStatus.EXECUTING:
-                plan.status = OrganizationPlanStatus.PARTIALLY_COMPLETED
-                plan.completed_at = now
+            if plan:
+                # Recalculate completed and failed counts from database
+                comp_stmt = select(OrganizationPlanItem).where(
+                    OrganizationPlanItem.plan_id == plan_id,
+                    OrganizationPlanItem.status == PlanItemStatus.COMPLETED
+                )
+                fail_stmt = select(OrganizationPlanItem).where(
+                    OrganizationPlanItem.plan_id == plan_id,
+                    OrganizationPlanItem.status == PlanItemStatus.FAILED
+                )
+                comp_res = await self.db.execute(comp_stmt)
+                fail_res = await self.db.execute(fail_stmt)
+
+                completed_count = len(comp_res.scalars().all())
+                failed_count = len(fail_res.scalars().all())
+
+                plan.completed_count = completed_count
+                plan.failed_count = failed_count
+
+                if plan.status == OrganizationPlanStatus.EXECUTING:
+                    plan.status = (
+                        OrganizationPlanStatus.PARTIALLY_COMPLETED
+                        if completed_count > 0
+                        else OrganizationPlanStatus.FAILED
+                    )
+                    plan.completed_at = now
 
         await self.db.commit()
         logger.warning(

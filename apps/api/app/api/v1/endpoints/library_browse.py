@@ -3,9 +3,13 @@ Library Browse Endpoints
 ------------------------
 Provides rich discovery, browsing, searching, and watch-state management for the Netflix-style experience.
 """
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Iterator
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+import mimetypes
+import os
+from pathlib import Path
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select, func, or_, desc, asc
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +21,7 @@ from app.models.review import ReviewItem, ReviewStatus
 from app.models.watch_history import WatchHistory
 from app.services.metadata_service import MetadataService
 from app.services.ingestion_service import LibraryIngestionService
+from app.core.logging import logger
 from app.schemas.browse import (
     GenreBadge,
     MediaTechnicalInfo,
@@ -38,6 +43,81 @@ from app.schemas.browse import (
 )
 
 router = APIRouter(prefix="/library", tags=["Library Browse"])
+
+
+def _is_under_root(resolved_file: Path, root_path: str) -> bool:
+    try:
+        root = Path(root_path).resolve()
+        resolved_file.relative_to(root)
+        return True
+    except Exception:
+        return False
+
+
+async def _authorize_media_file_path(file_path: str, db: AsyncSession) -> Path:
+    """Resolve a media file path and ensure it is under a registered MediaRoot."""
+    resolved = Path(file_path).resolve()
+    if not resolved.exists() or not resolved.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file not found on disk")
+    res = await db.execute(select(MediaRoot.path))
+    roots = [r[0] for r in res.all()]
+    if not any(_is_under_root(resolved, rp) for rp in roots):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="File path is outside registered library roots")
+    return resolved
+
+
+def _parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
+    if not range_header or not range_header.startswith("bytes="):
+        return 0, file_size - 1
+    spec = range_header.replace("bytes=", "", 1).strip()
+    # Single range only
+    if "," in spec:
+        spec = spec.split(",")[0].strip()
+    if "-" not in spec:
+        raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, detail="Invalid Range header")
+    start_s, end_s = spec.split("-", 1)
+    if start_s == "":
+        # suffix bytes
+        try:
+            length = int(end_s)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, detail="Invalid Range header")
+        if length <= 0:
+            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, detail="Invalid Range header")
+        start = max(file_size - length, 0)
+        end = file_size - 1
+    else:
+        try:
+            start = int(start_s)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, detail="Invalid Range header")
+        if end_s:
+            try:
+                end = int(end_s)
+            except ValueError:
+                raise HTTPException(status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE, detail="Invalid Range header")
+        else:
+            end = file_size - 1
+    if start >= file_size or start < 0 or end < start:
+        raise HTTPException(
+            status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+            detail="Requested Range Not Satisfiable",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    end = min(end, file_size - 1)
+    return start, end
+
+
+def _iter_file_range(path: Path, start: int, end: int, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    with path.open("rb") as f:
+        f.seek(start)
+        remaining = end - start + 1
+        while remaining > 0:
+            chunk = f.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
 
 
 def _compute_resolution_label(width: Optional[int], height: Optional[int]) -> Optional[str]:
@@ -885,6 +965,170 @@ async def get_home_dashboard(db: AsyncSession = Depends(get_db)) -> HomeResponse
         popular_series=pop_series,
         needs_review_count=needs_review,
     )
+
+
+# ------------------------------------------------------------------
+# Video Streaming (HTTP Range) — real local file playback
+# ------------------------------------------------------------------
+
+_STREAM_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".wmv": "video/x-ms-wmv",
+    ".ts": "video/mp2t",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".flv": "video/x-flv",
+}
+
+
+def _media_type_for(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in _STREAM_MEDIA_TYPES:
+        return _STREAM_MEDIA_TYPES[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+@router.get("/stream/media/{media_file_id}")
+async def stream_media_file(
+    media_file_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream a media file with HTTP Range support for in-browser playback."""
+    res = await db.execute(select(MediaFile).where(MediaFile.id == media_file_id))
+    mf = res.scalar_one_or_none()
+    if not mf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file record not found")
+    path = await _authorize_media_file_path(mf.file_path, db)
+    file_size = path.stat().st_size
+    media_type = _media_type_for(path)
+    range_header = request.headers.get("range")
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="{path.name}"',
+    }
+
+    if range_header:
+        start, end = _parse_range_header(range_header, file_size)
+        length = end - start + 1
+        headers.update({
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(length),
+        })
+        return StreamingResponse(
+            _iter_file_range(path, start, end),
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    headers["Content-Length"] = str(file_size)
+    return StreamingResponse(
+        _iter_file_range(path, 0, file_size - 1),
+        status_code=status.HTTP_200_OK,
+        media_type=media_type,
+        headers=headers,
+    )
+
+
+@router.get("/stream/movie/{movie_id}")
+async def stream_movie(
+    movie_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream the video file associated with a movie."""
+    res = await db.execute(select(Movie).where(Movie.id == movie_id))
+    movie = res.scalar_one_or_none()
+    if not movie or not movie.media_file_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Movie or media file not found")
+    return await stream_media_file(movie.media_file_id, request, db)
+
+
+@router.get("/stream/episode/{episode_id}")
+async def stream_episode(
+    episode_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream the video file associated with an episode."""
+    res = await db.execute(select(Episode).where(Episode.id == episode_id))
+    ep = res.scalar_one_or_none()
+    if not ep or not ep.media_file_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Episode or media file not found")
+    return await stream_media_file(ep.media_file_id, request, db)
+
+
+def _find_sidecar_subtitles(media_path: Path, media_file_id: int) -> list[dict]:
+    """Find sidecar subtitle files (.vtt/.srt) sharing the media's base name."""
+    candidates = []
+    stem = media_path.stem
+    for ext in (".vtt", ".srt"):
+        for p in sorted(media_path.parent.glob(f"{stem}*{ext}")):
+            if p.is_file():
+                candidates.append({
+                    "kind": ext.lstrip("."),
+                    "filename": p.name,
+                    "url": f"/api/library/stream/media/{media_file_id}/subtitle/{p.name}",
+                })
+    return candidates
+
+
+@router.get("/stream/media/{media_file_id}/subtitles")
+async def get_media_subtitles(
+    media_file_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    """List available sidecar subtitle files (.vtt/.srt) for a media file."""
+    res = await db.execute(select(MediaFile).where(MediaFile.id == media_file_id))
+    mf = res.scalar_one_or_none()
+    if not mf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file record not found")
+    path = await _authorize_media_file_path(mf.file_path, db)
+    return {"media_file_id": media_file_id, "subtitles": _find_sidecar_subtitles(path, media_file_id)}
+
+
+@router.get("/stream/media/{media_file_id}/subtitle/{filename}")
+async def get_media_subtitle_file(
+    media_file_id: int,
+    filename: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Serve a sidecar subtitle file (VTT served as-is; SRT converted to WebVTT)."""
+    res = await db.execute(select(MediaFile).where(MediaFile.id == media_file_id))
+    mf = res.scalar_one_or_none()
+    if not mf:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media file record not found")
+    media_path = await _authorize_media_file_path(mf.file_path, db)
+    # Only allow subtitle files next to the media file with matching base name intent; prevent traversal
+    safe_name = Path(filename).name
+    sub_path = (media_path.parent / safe_name).resolve()
+    try:
+        sub_path.relative_to(media_path.parent.resolve())
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid subtitle path")
+    if not sub_path.exists() or not sub_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subtitle file not found")
+    if sub_path.suffix.lower() not in (".vtt", ".srt"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported subtitle format")
+    # Basic same-base check
+    if sub_path.stem != media_path.stem and not sub_path.stem.startswith(media_path.stem):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Subtitle file does not belong to this media")
+
+    if sub_path.suffix.lower() == ".vtt":
+        return Response(content=sub_path.read_text(encoding="utf-8", errors="replace"), media_type="text/vtt; charset=utf-8")
+    # SRT -> WebVTT (simple conversion)
+    text = sub_path.read_text(encoding="utf-8", errors="replace")
+    if not text.lstrip().startswith("WEBVTT"):
+        text = "WEBVTT\n\n" + text.replace(",", ".")
+    return Response(content=text, media_type="text/vtt; charset=utf-8")
 
 
 # ------------------------------------------------------------------

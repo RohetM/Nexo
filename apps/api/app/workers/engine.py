@@ -39,8 +39,17 @@ class JobInfo:
 
 class JobEngine(ABC):
     @abstractmethod
-    async def enqueue(self, job_type: str, payload: Dict[str, Any]) -> str:
-        """Enqueue a new background task and return its job_id."""
+    async def enqueue(self, job_type: str, payload: Dict[str, Any], job_id: Optional[str] = None) -> str:
+        """Enqueue a new background task and return its job_id.
+
+        A caller-provided job_id (e.g. a persisted ScanJob id) is used as the
+        engine job identifier when supported, so SSE/cancel/status correlate.
+        """
+        pass
+
+    @abstractmethod
+    async def has_active(self, job_id: str) -> bool:
+        """True if the job id has an active (pending/running) process in this engine."""
         pass
 
     @abstractmethod
@@ -69,14 +78,25 @@ class LocalJobEngine(JobEngine):
     def register_handler(self, job_type: str, handler: Callable[[JobInfo], Coroutine[Any, Any, Any]]):
         self._handlers[job_type] = handler
 
-    async def enqueue(self, job_type: str, payload: Dict[str, Any]) -> str:
-        job_id = str(uuid.uuid4())
+    async def enqueue(self, job_type: str, payload: Dict[str, Any], job_id: Optional[str] = None) -> str:
+        """Enqueue a background task. A caller-provided job_id (e.g. a persisted ScanJob id)
+        is used as the engine's job identifier so SSE/cancel/status correlate correctly."""
+        job_id = job_id or str(uuid.uuid4())
         job_info = JobInfo(job_id=job_id, job_type=job_type, payload=payload)
         self._jobs[job_id] = job_info
 
         # Schedule execution in asyncio loop
         asyncio.create_task(self._run_job(job_info))
         return job_id
+
+    async def has_active(self, job_id: str) -> bool:
+        """True if this process currently has the job queued or running under the given id."""
+        job_info = self._jobs.get(job_id)
+        return bool(job_info and job_info.status in ("PENDING", "RUNNING"))
+
+    def is_cancelled(self, job_id: str) -> bool:
+        job_info = self._jobs.get(job_id)
+        return bool(job_info and job_info.status == "CANCELLED")
 
     async def _run_job(self, job_info: JobInfo):
         job_info.status = "RUNNING"
@@ -97,11 +117,13 @@ class LocalJobEngine(JobEngine):
 
         try:
             res = await handler(job_info)
-            job_info.status = "COMPLETED"
-            job_info.progress = 1.0
-            job_info.result = res if isinstance(res, dict) else {"result": res}
-            job_info.completed_at = datetime.now(timezone.utc)
-            job_info.message = "Completed"
+            # If a cooperative cancel already marked the job, do not overwrite it.
+            if job_info.status != "CANCELLED":
+                job_info.status = "COMPLETED"
+                job_info.progress = 1.0
+                job_info.result = res if isinstance(res, dict) else {"result": res}
+                job_info.completed_at = datetime.now(timezone.utc)
+                job_info.message = "Completed"
         except Exception as e:
             logger.error(f"Error executing job {job_info.job_id}: {e}", exc_info=True)
             job_info.status = "FAILED"
@@ -161,11 +183,19 @@ class LocalJobEngine(JobEngine):
 class CeleryJobEngine(JobEngine):
     """Production Celery + Redis job engine."""
     
-    async def enqueue(self, job_type: str, payload: Dict[str, Any]) -> str:
-        # Phase 1 stub connecting to Celery dispatch
+    async def enqueue(self, job_type: str, payload: Dict[str, Any], job_id: Optional[str] = None) -> str:
+        # Phase 1 stub connecting to Celery dispatch.
+        # Note: Celery assigns its own task id; a caller-supplied job_id cannot
+        # replace it, so correlation relies on the payload's correlation key.
         from app.workers.celery_app import celery_app
         task = celery_app.send_task(f"tasks.{job_type}", kwargs=payload)
         return task.id
+
+    async def has_active(self, job_id: str) -> bool:
+        """Check Celery for an active (non-terminal) task."""
+        from app.workers.celery_app import celery_app
+        res = celery_app.AsyncResult(job_id)
+        return res.status in ("PENDING", "STARTED", "RETRY")
 
     async def get_job_status(self, job_id: str) -> Optional[Dict[str, Any]]:
         from app.workers.celery_app import celery_app

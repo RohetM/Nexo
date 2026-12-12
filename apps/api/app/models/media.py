@@ -102,7 +102,12 @@ class MediaFile(Base, TimestampMixin):
     probe_status: Mapped[ProbeStatus] = mapped_column(
         Enum(ProbeStatus), default=ProbeStatus.PENDING, nullable=False, index=True
     )
-    is_duplicate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_duplicate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, index=True)
+    duplicate_of_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("media_files.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Content-only fingerprint used for duplicate detection (mtime-independent)
+    content_fingerprint: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     probe_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Extracted technical metadata

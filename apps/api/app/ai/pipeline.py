@@ -15,12 +15,12 @@ from app.ai.models import (
     EvidenceItem,
     EvidenceType,
     VisionContext,
+    LLMResponse,
 )
-from app.ai.providers.mock import (
-    MockLLMProvider,
-    MockVisionProvider,
-    MockTranscriptionProvider,
-    MockEmbeddingProvider,
+from app.providers.factory import (
+    get_llm_provider,
+    get_vision_provider,
+    get_transcription_provider,
 )
 from app.ai.extractors.subtitles import SubtitleExtractor
 from app.ai.extractors.frames import FrameSampler
@@ -38,11 +38,74 @@ class MediaIntelligencePipeline:
         self.db = db
         self.parser = MediaFilenameParser()
         self.metadata_service = MetadataService(db=db)
-        # Providers (Mock by default, extensible)
-        self.llm_provider = MockLLMProvider()
-        self.vision_provider = MockVisionProvider()
-        self.transcription_provider = MockTranscriptionProvider()
-        self.reasoner = IntelligenceReasoner(provider=self.llm_provider)
+        # Providers via factory. LLM and vision are OPTIONAL: when they are not
+        # configured (e.g. offline local mode), the pipeline still collects real
+        # local evidence (subtitles, transcription) and honestly falls back to
+        # deterministic fusion + NEEDS_REVIEW — it never fabricates an AI match.
+        from app.core.config import ConfigurationError
+        self.llm_provider: Optional[Any] = None
+        self.vision_provider: Optional[Any] = None
+        try:
+            self.llm_provider = get_llm_provider()
+        except ConfigurationError as e:
+            logger.warning(f"LLM provider not configured — running without AI reasoning: {e}")
+        except Exception as e:
+            logger.warning(f"LLM provider init failed — running without AI reasoning: {e}")
+        try:
+            self.vision_provider = get_vision_provider()
+        except ConfigurationError as e:
+            logger.warning(f"Vision provider not configured — skipping frame analysis: {e}")
+        except Exception as e:
+            logger.warning(f"Vision provider init failed — skipping frame analysis: {e}")
+        # Transcription backend is config-driven ('local' offline or 'openai' cloud);
+        # construction is cheap — unavailability surfaces as a clear error at transcribe time.
+        self.transcription_provider = get_transcription_provider()
+        self.reasoner = IntelligenceReasoner(provider=self.llm_provider) if self.llm_provider else None
+
+    async def _recover_candidates_from_dialogue(self, sub_text: str) -> List[Dict[str, Any]]:
+        """Recover metadata candidates from salient dialogue terms via REAL metadata searches.
+
+        Generic strategy: rank words by frequency/length, ignore common stopwords,
+        take the top distinct terms, and probe movie/series search. Candidates are
+        strictly proposals — the fusion/review stages make the decision.
+        """
+        import re
+        from collections import Counter
+
+        stopwords = {
+            "the", "and", "you", "that", "this", "with", "what", "your", "have", "from", "they",
+            "know", "will", "just", "like", "were", "been", "into", "there", "then", "when", "would",
+            "about", "could", "them", "than", "dont", "cant", "yeah", "okay", "right", "gonna",
+        }
+        words: List[str] = []
+        for line in (sub_text or "").splitlines():
+            for w in re.findall(r"[a-zA-Z']{4,}", line):
+                w_lower = w.lower().strip("'")
+                if w_lower in stopwords:
+                    continue
+                # keep capitalized words (likely names) first-class, others by frequency
+                words.append(w_lower)
+        if not words:
+            return []
+        freq = Counter(words)
+        terms = [w for w, _ in freq.most_common(6) if len(w) >= 4][:3]
+        candidates: List[Dict[str, Any]] = []
+        for term in terms:
+            try:
+                m_res = await self.metadata_service.search_movies(term)
+                for r in m_res[:3]:
+                    candidates.append(r.model_dump())
+            except Exception as e:
+                logger.debug(f"Dialogue candidate search (movie, '{term}') failed: {e}")
+            try:
+                s_res = await self.metadata_service.search_series(term)
+                for r in s_res[:3]:
+                    candidates.append(r.model_dump())
+            except Exception as e:
+                logger.debug(f"Dialogue candidate search (series, '{term}') failed: {e}")
+            if candidates:
+                break
+        return candidates[:5]
 
     async def _save_ai_result_cache(self, cache_key: str, result: IntelligenceResult):
         res = await self.db.execute(
@@ -193,6 +256,7 @@ class MediaIntelligencePipeline:
         # 5. Progressive AI Escalation
         logger.info(f"[AI Escalation] Running progressive multimodal intelligence for {media_file.filename}")
         stages_executed = ["deterministic_parse"]
+        warnings: List[str] = []
         evidence_items: List[EvidenceItem] = [
             EvidenceItem(
                 type=EvidenceType.FILENAME,
@@ -217,83 +281,106 @@ class MediaIntelligencePipeline:
                 )
             )
 
-            # Candidate recovery if initial candidates were empty or low confidence
-            if not candidates or det_conf < 0.50:
-                sub_lower = sub_text.lower()
-                if "walter" in sub_lower or "jesse" in sub_lower or "breaking" in sub_lower:
-                    try:
-                        s_matches = await self.metadata_service.search_series("Breaking Bad")
-                        candidates = [r.model_dump() for r in s_matches[:5]]
-                    except Exception:
-                        pass
-                elif "batman" in sub_lower or "dark knight" in sub_lower or "joker" in sub_lower:
-                    try:
-                        m_matches = await self.metadata_service.search_movies("The Dark Knight")
-                        candidates = [r.model_dump() for r in m_matches[:5]]
-                    except Exception:
-                        pass
-                elif "inception" in sub_lower or "cobb" in sub_lower:
-                    try:
-                        m_matches = await self.metadata_service.search_movies("Inception")
-                        candidates = [r.model_dump() for r in m_matches[:5]]
-                    except Exception:
-                        pass
+            # Candidate recovery when deterministic parsing found nothing usable:
+            # probe the metadata service with salient dialogue terms (real searches,
+            # never hardcoded to specific titles).
+            if candidates or det_conf >= 0.50:
+                pass
+            else:
+                reused_candidates = await self._recover_candidates_from_dialogue(sub_text)
+                if reused_candidates:
+                    candidates = reused_candidates
 
-        # Stage 2: Audio Transcription
+        # Stage 2: Audio Transcription (local by default, config-driven; errors are reported, never faked)
         transcript_text = None
         if settings.ENABLE_TRANSCRIPTION:
             await notify("audio_transcription", 0.50)
             stages_executed.append("audio_transcription")
             audio_sample = await AudioSampler.sample_audio(media_file, job_id)
             if audio_sample:
-                tr_res = await self.transcription_provider.transcribe(audio_sample)
-                transcript_text = tr_res.text
-                evidence_items.append(
-                    EvidenceItem(
-                        type=EvidenceType.TRANSCRIPT,
-                        source="audio_sample",
-                        value=f"Dialogue: '{transcript_text[:120]}...'",
-                        confidence=0.88,
-                    )
-                )
+                try:
+                    tr_res = await self.transcription_provider.transcribe(audio_sample)
+                    transcript_text = tr_res.text
+                    if transcript_text:
+                        evidence_items.append(
+                            EvidenceItem(
+                                type=EvidenceType.TRANSCRIPT,
+                                source="audio_sample",
+                                value=f"Dialogue: '{transcript_text[:120]}...'",
+                                confidence=0.88,
+                            )
+                        )
+                    else:
+                        warnings.append("Transcription returned no speech text (audio may be non-speech).")
+                except Exception as e:
+                    warnings.append(f"Transcription unavailable: {e}")
+                    logger.warning(f"Transcription failed for {filename}: {e}")
 
         # Stage 3: Video Frame Sampling & Vision
         vision_descriptions: List[str] = []
-        if settings.ENABLE_VISION_ANALYSIS:
+        if settings.ENABLE_VISION_ANALYSIS and self.vision_provider:
             await notify("vision_analysis", 0.70)
             stages_executed.append("vision_analysis")
             frames = await FrameSampler.sample_frames(media_file, job_id, max_frames=settings.AI_MAX_FRAMES)
             if frames:
-                v_res = await self.vision_provider.analyze_frames(
-                    frames,
-                    context=VisionContext(
-                        filename=media_file.filename,
-                        candidate_titles=[c.get("title", "") for c in candidates],
-                    ),
-                )
-                vision_descriptions = v_res.descriptions
-                for desc in vision_descriptions[:3]:
-                    evidence_items.append(
-                        EvidenceItem(
-                            type=EvidenceType.VISION,
-                            source="frame_sampler",
-                            value=desc,
-                            confidence=v_res.confidence,
-                        )
+                try:
+                    v_res = await self.vision_provider.analyze_frames(
+                        frames,
+                        context=VisionContext(
+                            filename=media_file.filename,
+                            candidate_titles=[c.get("title", "") for c in candidates],
+                        ),
                     )
+                    vision_descriptions = v_res.descriptions
+                    for desc in vision_descriptions[:3]:
+                        evidence_items.append(
+                            EvidenceItem(
+                                type=EvidenceType.VISION,
+                                source="frame_sampler",
+                                value=desc,
+                                confidence=v_res.confidence,
+                            )
+                        )
+                except Exception as e:
+                    warnings.append(f"Vision analysis unavailable: {e}")
+                    logger.warning(f"Vision analysis failed for {filename}: {e}")
 
         # Stage 4: Candidate-Aware LLM Reasoning
-        await notify("llm_reasoning", 0.85)
-        stages_executed.append("llm_reasoning")
-        llm_response = await self.reasoner.reason(
-            filename=media_file.filename,
-            duration_sec=media_file.duration,
-            candidates=candidates,
-            subtitle_evidence=sub_text,
-            transcript_evidence=transcript_text,
-            vision_evidence=vision_descriptions,
-            technical_info={"codec": media_file.video_codec, "container": media_file.extension},
-        )
+        llm_response: LLMResponse
+        if self.reasoner is None:
+            # Honest offline mode: no AI reasoning configured. Do not claim a match.
+            llm_response = LLMResponse(
+                selected_candidate_id=None,
+                confidence=0.0,
+                reasoning=["LLM provider not configured — evidence fusion only."],
+                supporting_evidence=[],
+                contradicting_evidence=[],
+                needs_review=True,
+            )
+        else:
+            await notify("llm_reasoning", 0.85)
+            stages_executed.append("llm_reasoning")
+            try:
+                llm_response = await self.reasoner.reason(
+                    filename=media_file.filename,
+                    duration_sec=media_file.duration,
+                    candidates=candidates,
+                    subtitle_evidence=sub_text,
+                    transcript_evidence=transcript_text,
+                    vision_evidence=vision_descriptions,
+                    technical_info={"codec": media_file.video_codec, "container": media_file.extension},
+                )
+            except Exception as e:
+                warnings.append(f"AI reasoning failed — needs review: {e}")
+                logger.warning(f"LLM reasoning failed for {filename}: {e}")
+                llm_response = LLMResponse(
+                    selected_candidate_id=None,
+                    confidence=0.0,
+                    reasoning=[f"AI provider error: {e}"],
+                    supporting_evidence=[],
+                    contradicting_evidence=[],
+                    needs_review=True,
+                )
 
         # Stage 5: Multi-modal Evidence Fusion
         await notify("evidence_fusion", 0.95)
@@ -333,7 +420,7 @@ class MediaIntelligencePipeline:
         result = IntelligenceResult(
             media_file_id=file_id,
             pipeline_version=settings.AI_PIPELINE_VERSION,
-            provider="MockAIProvider",
+            provider=settings.AI_PROVIDER,
             model=settings.AI_MODEL,
             status=status_label,
             deterministic_confidence=det_conf,
@@ -341,7 +428,7 @@ class MediaIntelligencePipeline:
             final_confidence=final_conf,
             selected_candidate=selected_candidate_dict,
             evidence=evidence_items,
-            warnings=llm_response.contradicting_evidence,
+            warnings=list(llm_response.contradicting_evidence) + warnings,
             stages_executed=stages_executed,
             skipped_ai=False,
             estimated_cost_usd=0.0,

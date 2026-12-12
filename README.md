@@ -79,15 +79,7 @@ npm install
 cd ../..
 ```
 
-### 3. Seed Demo Environment
-```bash
-# Seed realistic demo media fixtures and database records
-$env:PYTHONPATH="apps/api"; .venv\Scripts\python -m app.demo --seed
-# On Linux/macOS:
-PYTHONPATH=apps/api .venv/bin/python -m app.demo --seed
-```
-
-### 4. Start Development Servers
+### 3. Start Development Servers
 ```bash
 # Terminal 1: Backend API
 cd apps/api
@@ -131,8 +123,7 @@ nexo/
 │   │   │   ├── models/          # SQLAlchemy 2.0 Async Models
 │   │   │   ├── schemas/         # Pydantic v2 Request/Response Schemas
 │   │   │   ├── organization/    # Planner, Executor, Rollback, Recovery
-│   │   │   ├── services/        # Metadata & AI Pipeline Services
-│   │   │   └── demo.py          # Demo Environment & Fixture Generator
+│   │   │   └── services/        # Metadata & AI Pipeline Services
 │   │   └── tests/               # 192+ Automated Tests
 │   │
 │   └── web/                     # Next.js 15 Web Application
@@ -145,8 +136,6 @@ nexo/
 │   ├── database.md              # Database Models & ER Diagram
 │   ├── file-organization.md     # Safety Invariants & Execution Engine
 │   └── development.md           # Developer & Production Deployment Guide
-│
-└── demo-media/                  # Generated Local Media Fixtures
 ```
 
 ---

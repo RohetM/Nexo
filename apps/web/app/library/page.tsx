@@ -432,13 +432,13 @@ export default function LibraryPage() {
                 <input
                   type="text"
                   required
-                  placeholder="e.g. C:\Users\YourUser\Downloads or ./demo_media"
+                  placeholder="e.g. D:\Telegram Desktop"
                   value={folderPath}
                   onChange={(e) => setFolderPath(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-lg bg-[#161822] border border-[#272a38] text-white text-sm font-mono focus:outline-none focus:border-red-500 transition-colors"
                 />
                 <p className="text-[11px] text-gray-400">
-                  Tip: For testing, you can use <code className="text-red-400 font-mono">./demo_media</code> which is automatically created.
+                  Tip: Specify the absolute directory path of your media folder.
                 </p>
               </div>
 

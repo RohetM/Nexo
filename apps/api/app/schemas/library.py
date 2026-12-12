@@ -79,6 +79,8 @@ class MediaFileResponse(BaseModel):
     audio_language: Optional[str] = None
     has_subtitles: bool = False
     subtitle_languages: Optional[List[str]] = None
+    is_duplicate: bool = False
+    duplicate_of_id: Optional[int] = None
     created_at: datetime
 
 

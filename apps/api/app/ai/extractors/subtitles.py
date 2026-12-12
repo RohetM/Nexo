@@ -90,7 +90,16 @@ class SubtitleExtractor:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Embedded subtitle extraction timed out for {file_path.name}")
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+                    stdout = None
                 if stdout:
                     raw_text = stdout.decode("utf-8", errors="ignore")
                     cleaned = cls._clean_srt_text(raw_text)

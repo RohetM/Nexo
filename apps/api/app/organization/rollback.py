@@ -151,7 +151,29 @@ class OrganizationRollbackEngine:
         dest = Path(op.destination_path)
         source = Path(op.source_path)
 
-        # 1. Destination must still exist
+        # 1. First check if source exists and already contains the correct file (self-healing / manual rollback / retry)
+        if source.exists():
+            try:
+                occupant_fp = await FileFingerprinter.fingerprint(source)
+                if op.source_fingerprint and occupant_fp == op.source_fingerprint:
+                    # File already at source — rollback already completed
+                    op.status = OrgOperationStatus.ROLLED_BACK
+                    op.rolled_back_at = datetime.now(timezone.utc)
+                    return True
+                else:
+                    op.status = OrgOperationStatus.ROLLBACK_BLOCKED
+                    op.rollback_blocked_reason = (
+                        f"Original source path is occupied by a different file: {source}"
+                    )
+                    await self.db.commit()
+                    raise RollbackBlockedError(
+                        f"Operation {op.id}: source path occupied by different file — "
+                        f"rollback blocked to prevent overwrite"
+                    )
+            except (OSError, FileNotFoundError):
+                pass  # source not readable — proceed to check destination
+
+        # 2. Destination must still exist
         if not dest.exists():
             op.status = OrgOperationStatus.ROLLBACK_BLOCKED
             op.rollback_blocked_reason = (
@@ -162,7 +184,7 @@ class OrganizationRollbackEngine:
                 f"Operation {op.id}: organized destination no longer exists: {dest}"
             )
 
-        # 2. Verify destination fingerprint hasn't changed since organization
+        # 3. Verify destination fingerprint hasn't changed since organization
         if op.destination_fingerprint:
             try:
                 current_dest_fp = await FileFingerprinter.fingerprint(dest)
@@ -183,29 +205,6 @@ class OrganizationRollbackEngine:
                 op.rollback_blocked_reason = "Cannot verify destination fingerprint"
                 await self.db.commit()
                 raise RollbackBlockedError(f"Operation {op.id}: cannot fingerprint destination")
-
-        # 3. Source path must not be occupied by a DIFFERENT file
-        if source.exists():
-            try:
-                occupant_fp = await FileFingerprinter.fingerprint(source)
-                # If somehow the same file is already back, it's fine — skip
-                if op.source_fingerprint and occupant_fp == op.source_fingerprint:
-                    # File already at source — rollback already completed
-                    op.status = OrgOperationStatus.ROLLED_BACK
-                    op.rolled_back_at = datetime.now(timezone.utc)
-                    return True
-                else:
-                    op.status = OrgOperationStatus.ROLLBACK_BLOCKED
-                    op.rollback_blocked_reason = (
-                        f"Original source path is occupied by a different file: {source}"
-                    )
-                    await self.db.commit()
-                    raise RollbackBlockedError(
-                        f"Operation {op.id}: source path occupied by different file — "
-                        f"rollback blocked to prevent overwrite"
-                    )
-            except (OSError, FileNotFoundError):
-                pass  # source not readable — proceed to attempt move
 
         # 4. Create parent directories for source if needed
         try:

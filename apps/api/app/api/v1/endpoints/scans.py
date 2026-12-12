@@ -24,6 +24,10 @@ async def execute_scan_task(job_info):
     media_root_id = job_info.payload["media_root_id"]
     engine = get_job_engine()
 
+    # The scanner checks the authoritative self.cancel_requested flag between files
+    def cancel_check() -> bool:
+        return getattr(engine, "is_cancelled", lambda _id: False)(job_info.job_id)
+
     async with get_session_context() as db:
         scanner = MediaScanner(db=db)
 
@@ -41,6 +45,7 @@ async def execute_scan_task(job_info):
             media_root_id=media_root_id,
             scan_id=scan_id,
             progress_callback=on_progress,
+            cancel_check=cancel_check,
         )
         return summary.to_dict()
 
@@ -61,13 +66,28 @@ async def start_scan(payload: ScanCreateRequest, db: AsyncSession = Depends(get_
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Media root not found")
 
     # Check if a scan is already running for this root
-    running_scan = await db.execute(
+    running_scans = (await db.execute(
         select(ScanJob).where(
             ScanJob.media_root_id == payload.media_root_id,
             ScanJob.status.in_([JobStatus.PENDING, JobStatus.RUNNING]),
         )
-    )
-    if running_scan.scalar_one_or_none():
+    )).scalars().all()
+
+    engine = get_job_engine()
+    still_active: List[str] = []
+    for job in running_scans:
+        # A persisted PENDING/RUNNING job whose engine has no live process is a stale
+        # leftover from an interrupted run (crash/restart) — supersede it so the
+        # root isn't deadlocked and the incremental design resumes cleanly.
+        if not await engine.has_active(job.id):
+            job.status = JobStatus.FAILED
+            job.error_message = "Interrupted: previous scan did not finish (crash/restart). Superseded by this scan."
+            job.completed_at = datetime.now(timezone.utc)
+        else:
+            still_active.append(job.id)
+    await db.commit()
+
+    if still_active:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="A scan is already active for this media folder.",
@@ -83,11 +103,12 @@ async def start_scan(payload: ScanCreateRequest, db: AsyncSession = Depends(get_
     await db.commit()
     await db.refresh(scan_job)
 
-    # Enqueue background task
-    engine = get_job_engine()
+    # Enqueue background task, keyed on the persisted scan_id so SSE streams,
+    # status lookups and cancellations all correlate to the same job id.
     await engine.enqueue(
         job_type="scan_library",
         payload={"scan_id": scan_id, "media_root_id": payload.media_root_id},
+        job_id=scan_id,
     )
 
     return ScanResponse(

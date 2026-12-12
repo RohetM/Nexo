@@ -51,7 +51,15 @@ class FrameSampler:
                     str(out_img),
                 ]
                 proc = await asyncio.create_subprocess_exec(*cmd)
-                await asyncio.wait_for(proc.communicate(), timeout=6.0)
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=6.0)
+                except asyncio.TimeoutError:
+                    logger.warning(f"Frame sampling timed out at {ts}s for {file_path.name}")
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
 
                 if out_img.exists() and out_img.stat().st_size > 0:
                     frames.append(

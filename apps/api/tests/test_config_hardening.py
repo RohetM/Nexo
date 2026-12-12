@@ -29,8 +29,8 @@ def test_settings_validation_detects_missing_tmdb_key_when_provider_tmdb():
     assert any("TMDB_API_KEY is not configured" in issue for issue in issues)
 
 
-def test_settings_validation_passes_cleanly_for_mock_defaults():
-    """Verify zero-setup default mode passes validation without issues."""
+def test_settings_validation_detects_mock_providers():
+    """Verify validation flags disabled 'mock' providers."""
     s = Settings(
         ENVIRONMENT="development",
         METADATA_PROVIDER="mock",
@@ -38,4 +38,5 @@ def test_settings_validation_passes_cleanly_for_mock_defaults():
         JOB_ENGINE="local",
     )
     issues = s.validate_configuration()
-    assert len(issues) == 0
+    assert any("METADATA_PROVIDER is 'mock' which is disabled" in issue for issue in issues)
+    assert any("AI_PROVIDER is 'mock' which is disabled" in issue for issue in issues)

@@ -16,6 +16,7 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime, timezone
 from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -199,8 +200,12 @@ class LibraryIngestionService:
     async def _ingest_movie(self, mf: MediaFile, id_result: IdentificationResult) -> bool:
         """Create or update a Movie record. Returns True if newly created."""
         # Check if a Movie already linked to this MediaFile
+        # Eager-load genres: reassigning `existing.genres` would otherwise lazy-load
+        # the old collection and raise MissingGreenlet in async SQLAlchemy.
         existing_res = await self.db.execute(
-            select(Movie).where(Movie.media_file_id == mf.id)
+            select(Movie)
+            .options(selectinload(Movie.genres))
+            .where(Movie.media_file_id == mf.id)
         )
         existing = existing_res.scalar_one_or_none()
 

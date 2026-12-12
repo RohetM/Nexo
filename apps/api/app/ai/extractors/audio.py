@@ -46,7 +46,15 @@ class AudioSampler:
                 str(out_audio),
             ]
             proc = await asyncio.create_subprocess_exec(*cmd)
-            await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=8.0)
+            except asyncio.TimeoutError:
+                logger.warning(f"Audio sampling timed out for {file_path.name}")
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
 
             if out_audio.exists() and out_audio.stat().st_size > 0:
                 logger.info(f"Sampled {duration_sec}s audio for {file_path.name}")

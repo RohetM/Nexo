@@ -80,3 +80,24 @@ async def test_probe_non_existent_file(tmp_path):
     res = await MediaProbe.probe(f)
     assert res.status == ProbeStatus.FAILED
     assert "does not exist" in res.error.lower()
+
+
+@pytest.mark.asyncio
+async def test_probe_timeout_kills_process(tmp_path):
+    f = tmp_path / "timeout.mkv"
+    f.write_bytes(b"dummy_bytes")
+
+    import asyncio
+    from unittest.mock import Mock, AsyncMock
+    mock_proc = AsyncMock()
+    mock_proc.communicate = AsyncMock(side_effect=asyncio.TimeoutError())
+    mock_proc.kill = Mock()
+    mock_proc.wait = AsyncMock()
+
+    with patch("shutil.which", return_value="ffprobe"), \
+         patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        res = await MediaProbe.probe(f)
+        assert res.status == ProbeStatus.FAILED
+        assert "timed out" in res.error.lower()
+        mock_proc.kill.assert_called_once()
+        mock_proc.wait.assert_called_once()

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, use } from "react";
+import { useState, useEffect, use, useRef } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -13,12 +13,14 @@ import {
   Play,
   Loader2,
   Check,
+  X,
+  AlertTriangle,
 } from "lucide-react";
 import { ArtworkImage, formatArtworkUrl } from "@/components/media/ArtworkImage";
 import { RatingBadge } from "@/components/media/RatingBadge";
 import { GenreBadge } from "@/components/media/GenreBadge";
 import { EpisodeCard } from "@/components/media/EpisodeCard";
-import { SeriesDetail, SeasonDetail } from "@/types";
+import { SeriesDetail, SeasonDetail, EpisodeItem } from "@/types";
 import { cn } from "@/lib/utils";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -31,6 +33,12 @@ export default function SeriesDetailPage({ params }: { params: Promise<{ id: str
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [markingAll, setMarkingAll] = useState(false);
+  const [activeEpisode, setActiveEpisode] = useState<EpisodeItem | null>(null);
+  const [playerError, setPlayerError] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastSavedRef = useRef<number>(0);
+  const SAVE_INTERVAL_MS = 10000;
 
   const fetchSeries = async () => {
     setLoading(true);
@@ -100,6 +108,74 @@ export default function SeriesDetailPage({ params }: { params: Promise<{ id: str
     } finally {
       setMarkingAll(false);
     }
+  };
+
+  const saveProgress = async (positionSeconds: number, completed = false) => {
+    if (!activeEpisode) return;
+    try {
+      await fetch(`${API_BASE}/api/library/watch-state/episode/${activeEpisode.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ position_seconds: Math.floor(positionSeconds), completed, is_watched: completed }),
+      });
+    } catch (err) {
+      console.error("Failed to save episode playback progress", err);
+    }
+  };
+
+  const handleEpisodePlay = (ep: EpisodeItem) => {
+    if (!ep.media_file_id) {
+      setPlayerError("This episode has no linked video file yet. Run a scan and approve organization first.");
+      return;
+    }
+    setPlayerError(null);
+    setActiveEpisode(ep);
+  };
+
+  const persistProgressNow = async () => {
+    const v = videoRef.current;
+    if (!v || !v.duration) return;
+    const nearEnd = v.currentTime / v.duration >= 0.95;
+    await saveProgress(v.currentTime, nearEnd);
+  };
+
+  const handleLoadedMetadata = () => {
+    const v = videoRef.current;
+    if (!v || !activeEpisode) return;
+    const resumeAt = activeEpisode.last_position_seconds ?? 0;
+    if (resumeAt > 5 && v.duration && resumeAt < v.duration - 30) {
+      v.currentTime = resumeAt;
+    }
+  };
+
+  const handleTimeUpdate = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    const now = Date.now();
+    if (now - lastSavedRef.current > SAVE_INTERVAL_MS) {
+      lastSavedRef.current = now;
+      const nearEnd = v.duration ? v.currentTime / v.duration >= 0.95 : false;
+      saveProgress(v.currentTime, nearEnd);
+    }
+  };
+
+  const handleEnded = () => {
+    const v = videoRef.current;
+    if (v) saveProgress(v.duration ? v.duration - 1 : 0, true);
+  };
+
+  const handleVideoError = () => {
+    setPlayerError(
+      "This video format cannot be played directly in the browser (unsupported codec or file unreadable). " +
+      "Browsers can natively play MP4 (H.264/AAC), WebM, and similar formats."
+    );
+  };
+
+  const closePlayer = async () => {
+    await persistProgressNow();
+    setActiveEpisode(null);
+    setPlayerError(null);
+    fetchSeries();
   };
 
   if (loading) {
@@ -242,6 +318,7 @@ export default function SeriesDetailPage({ params }: { params: Promise<{ id: str
                 episode={ep}
                 seriesTitle={series.title}
                 onWatchStateChange={handleEpisodeWatchStateChange}
+                onPlay={handleEpisodePlay}
               />
             ))}
           </div>
@@ -270,6 +347,51 @@ export default function SeriesDetailPage({ params }: { params: Promise<{ id: str
           </div>
         )}
       </div>
+      {/* Player overlay */}
+      {activeEpisode && series && (
+        <div className="fixed inset-0 z-[100] bg-black/95 backdrop-blur-sm flex flex-col animate-fadeIn">
+          <div className="flex items-center justify-between px-4 sm:px-6 py-3 border-b border-white/10">
+            <div className="min-w-0">
+              <h3 className="text-white text-sm sm:text-base font-bold truncate">{series.title}</h3>
+              <p className="text-xs text-gray-400 truncate">
+                S{activeEpisode.season_number.toString().padStart(2, "0")}
+                E{activeEpisode.episode_number.toString().padStart(2, "0")} • {activeEpisode.title}
+              </p>
+            </div>
+            <button
+              onClick={closePlayer}
+              className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-white/10 transition-colors flex-shrink-0"
+              title="Close player (progress is saved)"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {playerError && (
+            <div className="mx-4 mt-3 p-3 rounded-lg bg-amber-950/70 border border-amber-700/60 text-amber-200 text-xs flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+              <p>{playerError}</p>
+            </div>
+          )}
+
+          <div className="flex-1 flex items-center justify-center p-2 sm:p-4 overflow-hidden">
+            <video
+              ref={videoRef}
+              src={`${API_BASE}/api/library/stream/episode/${activeEpisode.id}`}
+              controls
+              autoPlay
+              crossOrigin="anonymous"
+              preload="auto"
+              onLoadedMetadata={handleLoadedMetadata}
+              onTimeUpdate={handleTimeUpdate}
+              onPause={persistProgressNow}
+              onEnded={handleEnded}
+              onError={handleVideoError}
+              className="max-h-[80vh] w-auto max-w-full rounded-lg bg-black shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

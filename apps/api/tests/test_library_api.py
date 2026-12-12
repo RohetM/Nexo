@@ -51,13 +51,19 @@ async def test_scan_api_flow(client, tmp_path):
     assert res_scan.status_code == 202
     scan_id = res_scan.json()["scan_id"]
 
-    # Wait for async background task execution
-    await asyncio.sleep(0.3)
+    # Wait for async background task execution (poll; fixed sleeps are racy under CPU load)
+    deadline = asyncio.get_event_loop().time() + 10
+    while True:
+        res_get_scan = await client.get(f"/api/scans/{scan_id}")
+        assert res_get_scan.status_code == 200
+        scan_data = res_get_scan.json()
+        if scan_data["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+            break
+        if asyncio.get_event_loop().time() > deadline:
+            break
+        await asyncio.sleep(0.05)
 
     # 3. Get scan status
-    res_get_scan = await client.get(f"/api/scans/{scan_id}")
-    assert res_get_scan.status_code == 200
-    scan_data = res_get_scan.json()
     assert scan_data["status"] == "COMPLETED"
     assert scan_data["total_files"] == 1
     assert scan_data["new_files"] == 1

@@ -15,6 +15,7 @@ async def list_media_files(
     media_root_id: Optional[int] = Query(None, description="Filter by MediaRoot ID"),
     status: Optional[str] = Query(None, description="Filter by scan status (NEW, UNCHANGED, MODIFIED, MISSING, etc.)"),
     probe_status: Optional[str] = Query(None, description="Filter by probe status (SUCCESS, PENDING, UNAVAILABLE, FAILED)"),
+    duplicates: Optional[bool] = Query(None, description="Filter by duplicate flag (true = only duplicates, false = only unique)"),
     page: int = Query(1, ge=1, description="Page number (1-indexed)"),
     limit: int = Query(50, ge=1, le=200, description="Items per page"),
     db: AsyncSession = Depends(get_db),
@@ -26,6 +27,10 @@ async def list_media_files(
     if media_root_id is not None:
         query = query.where(MediaFile.media_root_id == media_root_id)
         count_query = count_query.where(MediaFile.media_root_id == media_root_id)
+
+    if duplicates is not None:
+        query = query.where(MediaFile.is_duplicate == duplicates)
+        count_query = count_query.where(MediaFile.is_duplicate == duplicates)
 
     if status:
         st_upper = status.upper()
@@ -72,6 +77,8 @@ async def list_media_files(
             audio_language=f.audio_language,
             has_subtitles=f.has_subtitles,
             subtitle_languages=f.subtitle_languages,
+            is_duplicate=f.is_duplicate,
+            duplicate_of_id=f.duplicate_of_id,
             created_at=f.created_at,
         )
         for f in files
@@ -120,5 +127,7 @@ async def get_media_file(media_file_id: int, db: AsyncSession = Depends(get_db))
         audio_language=f.audio_language,
         has_subtitles=f.has_subtitles,
         subtitle_languages=f.subtitle_languages,
+        is_duplicate=f.is_duplicate,
+        duplicate_of_id=f.duplicate_of_id,
         created_at=f.created_at,
     )
